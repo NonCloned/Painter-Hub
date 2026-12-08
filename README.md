@@ -1,0 +1,1 @@
+-- Put Painter Hub inside "autoexec" in your Executor.
