@@ -1,0 +1,2049 @@
+--[[
+    Painter Hub
+    A custom script loader for Roblox.
+
+    Made by: qqartix
+]]
+
+local VERSION = "v1.0.0"
+
+local env = (getgenv and getgenv()) or _G
+
+if env.PainterHubCustom and env.PainterHubCustom.Unload then
+    pcall(env.PainterHubCustom.Unload, true)
+end
+
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+local TextService = game:GetService("TextService")
+
+local ROOT_FOLDER = "PainterHubCustom"
+local SCRIPTS_FOLDER = ROOT_FOLDER .. "/Scripts"
+local IMAGES_FOLDER = ROOT_FOLDER .. "/Images"
+local SETTINGS_FILE = ROOT_FOLDER .. "/settings.json"
+
+local function ensureFolders()
+    pcall(function()
+        if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
+        if not isfolder(SCRIPTS_FOLDER) then makefolder(SCRIPTS_FOLDER) end
+        if not isfolder(IMAGES_FOLDER) then makefolder(IMAGES_FOLDER) end
+    end)
+end
+ensureFolders()
+
+local function trim(s)
+    return (tostring(s or ""):match("^%s*(.-)%s*$"))
+end
+
+local function sanitizeName(name)
+    name = tostring(name or ""):gsub("[^%w _%-]", "")
+    return trim(name)
+end
+
+local function folderPath(folder)
+    if folder then
+        return SCRIPTS_FOLDER .. "/" .. folder
+    end
+    return SCRIPTS_FOLDER
+end
+
+local function scriptPath(name, folder)
+    return folderPath(folder) .. "/" .. name .. ".txt"
+end
+
+local function folderDisplay(folder)
+    return folder and ("Scripts / " .. folder) or "Scripts"
+end
+
+local function listFolders()
+    local names = {}
+    local ok, entries = pcall(listfiles, SCRIPTS_FOLDER)
+    if ok and entries then
+        for _, path in ipairs(entries) do
+            local name = tostring(path):match("([^/\\]+)$")
+            local checked, isDir = pcall(isfolder, path)
+            if name and checked and isDir then table.insert(names, name) end
+        end
+    end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    return names
+end
+
+local DEFAULT_SETTINGS = {
+    ShowOnStart = true,
+    Keybind = "RightShift",
+    GuiWidth = 600,
+    GuiHeight = 400,
+    ScriptOrder = {},
+    FolderColors = {},
+    Theme = {
+        Color = "7A5AFF",
+        Transparency = 0,
+        Gradient = false,
+        GradientColor1 = "FF3B4A",
+        GradientColor2 = "8B3DFF",
+        GradientRotation = 45,
+        Image = false,
+        ImageSource = "",
+        ImageTransparency = 0.5,
+        ImageColor = "FFFFFF",
+        ImageSizeX = 1,
+        ImageSizeY = 1,
+        ImagePosX = 0.5,
+        ImagePosY = 0.5,
+        CachedURL = "",
+    },
+}
+
+local function deepCopy(t)
+    local out = {}
+    for k, v in pairs(t) do
+        out[k] = (type(v) == "table") and deepCopy(v) or v
+    end
+    return out
+end
+
+local function mergeInto(dst, src)
+    for k, v in pairs(src) do
+        if type(v) == "table" and type(dst[k]) == "table" then
+            mergeInto(dst[k], v)
+        elseif type(v) == type(dst[k]) then
+            dst[k] = v
+        end
+    end
+end
+
+local settings = deepCopy(DEFAULT_SETTINGS)
+do
+    local ok, data = pcall(function()
+        if isfile(SETTINGS_FILE) then
+            return HttpService:JSONDecode(readfile(SETTINGS_FILE))
+        end
+    end)
+    if ok and type(data) == "table" then
+        mergeInto(settings, data)
+        if type(data.ScriptOrder) == "table" then
+            for key, order in pairs(data.ScriptOrder) do
+                if type(key) == "string" and type(order) == "table" then
+                    local cleanOrder = {}
+
+                    for _, name in ipairs(order) do
+                        if type(name) == "string" then
+                            table.insert(cleanOrder, name)
+                        end
+                    end
+
+                    settings.ScriptOrder[key] = cleanOrder
+                end
+            end
+        end
+
+        if type(data.FolderColors) == "table" then
+            for name, color in pairs(data.FolderColors) do
+                if type(name) == "string" and type(color) == "string" then
+                    settings.FolderColors[name] = color
+                end
+            end
+        end
+    end
+end
+
+local T = settings.Theme
+T.Transparency = math.clamp(T.Transparency, 0, 0.9)
+T.ImageTransparency = math.clamp(T.ImageTransparency, 0, 1)
+T.ImageSizeX = math.clamp(T.ImageSizeX, 0.1, 2)
+T.ImageSizeY = math.clamp(T.ImageSizeY, 0.1, 2)
+T.ImagePosX = math.clamp(T.ImagePosX, 0, 1)
+T.ImagePosY = math.clamp(T.ImagePosY, 0, 1)
+settings.GuiWidth = math.clamp(settings.GuiWidth, 430, 900)
+settings.GuiHeight = math.clamp(settings.GuiHeight, 280, 600)
+
+local function saveSettings()
+    pcall(function()
+        writefile(SETTINGS_FILE, HttpService:JSONEncode(settings))
+    end)
+end
+
+local saveToken = 0
+local function saveSoon()
+    saveToken += 1
+    local mine = saveToken
+    task.delay(0.5, function()
+        if mine == saveToken then saveSettings() end
+    end)
+end
+saveSettings()
+
+local ROOT_KEY = "[root]"
+local FOLDERS_KEY = "[folders]"
+
+local function orderList(key)
+    if type(settings.ScriptOrder[key]) ~= "table" then
+        settings.ScriptOrder[key] = {}
+    end
+    return settings.ScriptOrder[key]
+end
+
+local function getOrder(folder)
+    return orderList(folder or ROOT_KEY)
+end
+
+local function removeFromOrderKey(key, name)
+    local order = orderList(key)
+    local index = table.find(order, name)
+    if index then table.remove(order, index) end
+end
+
+local function removeFromOrder(folder, name)
+    removeFromOrderKey(folder or ROOT_KEY, name)
+end
+
+local function sortByOrder(names, order)
+    local present, used, result = {}, {}, {}
+    for _, name in ipairs(names) do present[name] = true end
+
+    for _, name in ipairs(order) do
+        if present[name] and not used[name] then
+            table.insert(result, name)
+            used[name] = true
+        end
+    end
+
+    local rest = {}
+    for _, name in ipairs(names) do
+        if not used[name] then table.insert(rest, name) end
+    end
+    table.sort(rest, function(a, b) return a:lower() < b:lower() end)
+    for _, name in ipairs(rest) do table.insert(result, name) end
+
+    return result
+end
+
+local function listScripts(folder)
+    local names = {}
+    local ok, files = pcall(listfiles, folderPath(folder))
+    if ok and files then
+        for _, path in ipairs(files) do
+            local name = tostring(path):match("([^/\\]+)%.txt$")
+            if name then table.insert(names, name) end
+        end
+    end
+    return sortByOrder(names, getOrder(folder))
+end
+
+local function orderedFolders()
+    return sortByOrder(listFolders(), orderList(FOLDERS_KEY))
+end
+
+local function toHex(c)
+    return string.format("%02X%02X%02X",
+        math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
+
+local function fromHex(s)
+    s = tostring(s or ""):gsub("#", "")
+    s = trim(s)
+    if #s == 6 and s:match("^%x+$") then
+        return Color3.fromRGB(tonumber(s:sub(1, 2), 16), tonumber(s:sub(3, 4), 16), tonumber(s:sub(5, 6), 16))
+    end
+    return nil
+end
+
+local function getGuiParent()
+    if gethui then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    return CoreGui
+end
+
+local connections = {}
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(connections, c)
+    return c
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PainterHubCustom"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.DisplayOrder = 999
+if syn and syn.protect_gui then pcall(syn.protect_gui, screenGui) end
+screenGui.Parent = getGuiParent()
+
+local theme = {}
+local reg = {}
+local TRANSP_FACTOR = { Background = 1, TopBar = 1, Element = 1, Accent = 0.5 }
+
+local bgFrame, bgImage, bgGradient
+
+local function computeTheme()
+    local base = fromHex(T.Color) or Color3.fromRGB(122, 90, 255)
+    local h, s, v = base:ToHSV()
+    theme.Background = Color3.fromHSV(h, s * 0.30, 0.10)
+    theme.TopBar = Color3.fromHSV(h, s * 0.34, 0.15)
+    theme.Element = Color3.fromHSV(h, s * 0.32, 0.22)
+    theme.Accent = Color3.fromHSV(h, s, math.max(v, 0.55))
+    local a = theme.Accent
+    local lum = a.R * 0.299 + a.G * 0.587 + a.B * 0.114
+    theme.OnAccent = (lum > 0.62) and Color3.fromRGB(20, 20, 28) or Color3.fromRGB(245, 245, 250)
+    theme.Text = Color3.fromRGB(235, 235, 245)
+    theme.SubText = Color3.fromRGB(165, 165, 180)
+    theme.Green = Color3.fromRGB(60, 170, 100)
+    theme.Red = Color3.fromRGB(200, 70, 70)
+    theme.Blue = Color3.fromRGB(70, 120, 200)
+    theme.Orange = Color3.fromRGB(214, 128, 44)
+end
+computeTheme()
+
+local function applyEntry(inst, e)
+    if e.bg then
+        inst.BackgroundColor3 = theme[e.bg]
+        local tr = T.Transparency * (TRANSP_FACTOR[e.bg] or 0)
+        if e.cap then tr = math.min(tr, e.cap) end
+        inst.BackgroundTransparency = tr
+    end
+    if e.textAuto then
+        inst.TextColor3 = theme[(e.bg == "Accent") and "OnAccent" or "Text"]
+    elseif e.text then
+        inst.TextColor3 = theme[e.text]
+    end
+    if e.placeholder then inst.PlaceholderColor3 = theme[e.placeholder] end
+    if e.stroke then inst.Color = theme[e.stroke] end
+    if e.scroll then inst.ScrollBarImageColor3 = theme[e.scroll] end
+    if e.grad then
+        if T.Gradient then
+            inst.BackgroundColor3 = Color3.new(1, 1, 1)
+            e.grad.Enabled = true
+            e.grad.Color = ColorSequence.new(
+                fromHex(T.GradientColor1) or Color3.new(1, 1, 1),
+                fromHex(T.GradientColor2) or Color3.new(1, 1, 1)
+            )
+            e.grad.Rotation = T.GradientRotation
+        else
+            e.grad.Enabled = false
+            inst.BackgroundColor3 = theme[e.bg]
+        end
+    end
+end
+
+local function themed(inst, entry)
+    reg[inst] = entry
+    applyEntry(inst, entry)
+    return inst
+end
+
+local function applyBackdrop()
+    if not bgFrame then return end
+    if T.Gradient then
+        bgFrame.BackgroundColor3 = Color3.new(1, 1, 1)
+        bgGradient.Enabled = true
+        bgGradient.Color = ColorSequence.new(
+            fromHex(T.GradientColor1) or Color3.new(1, 1, 1),
+            fromHex(T.GradientColor2) or Color3.new(1, 1, 1)
+        )
+        bgGradient.Rotation = T.GradientRotation
+    else
+        bgGradient.Enabled = false
+        bgFrame.BackgroundColor3 = theme.Background
+    end
+    bgFrame.BackgroundTransparency = T.Transparency
+    bgImage.ImageTransparency = T.ImageTransparency
+    bgImage.ImageColor3 = fromHex(T.ImageColor) or Color3.new(1, 1, 1)
+    bgImage.Size = UDim2.new(T.ImageSizeX, 0, T.ImageSizeY, 0)
+    bgImage.Position = UDim2.new(T.ImagePosX, 0, T.ImagePosY, 0)
+    bgImage.Visible = (T.Image == true) and bgImage.Image ~= ""
+
+    for inst, e in pairs(reg) do
+        if e.grad and inst:IsDescendantOf(screenGui) then
+            applyEntry(inst, e)
+        end
+    end
+end
+
+local function applyTheme()
+    computeTheme()
+    for inst, e in pairs(reg) do
+        if inst:IsDescendantOf(screenGui) then
+            applyEntry(inst, e)
+        else
+            reg[inst] = nil
+        end
+    end
+    applyBackdrop()
+end
+
+local function setRole(inst, role)
+    local e = reg[inst]
+    if not e then return end
+    e.bg = role
+    TweenService:Create(inst, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        BackgroundColor3 = theme[role],
+        BackgroundTransparency = T.Transparency * (TRANSP_FACTOR[role] or 0),
+        TextColor3 = theme[(role == "Accent") and "OnAccent" or "Text"],
+    }):Play()
+end
+
+local function make(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props or {}) do inst[k] = v end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+local function corner(inst, radius)
+    return make("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, inst)
+end
+
+local function label(text, parent, size, pos, textSize, role)
+    local l = make("TextLabel", {
+        Text = text,
+        Font = Enum.Font.Gotham,
+        TextSize = textSize or 13,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Size = size or UDim2.new(1, 0, 0, 20),
+        Position = pos or UDim2.new(0, 0, 0, 0),
+    }, parent)
+    themed(l, { text = role or "Text" })
+    return l
+end
+
+local function button(text, role, parent, size, pos)
+    local b = make("TextButton", {
+        Text = text,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 13,
+        AutoButtonColor = false,
+        Size = size or UDim2.new(0, 80, 0, 28),
+        Position = pos or UDim2.new(0, 0, 0, 0),
+        BorderSizePixel = 0,
+    }, parent)
+    corner(b, 6)
+    themed(b, { bg = role, textAuto = true })
+
+    local info = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    b.MouseEnter:Connect(function()
+        local e = reg[b]
+        if e then
+            TweenService:Create(b, info, { BackgroundColor3 = theme[e.bg]:Lerp(Color3.new(1, 1, 1), 0.14) }):Play()
+        end
+    end)
+    b.MouseLeave:Connect(function()
+        local e = reg[b]
+        if e then
+            TweenService:Create(b, info, { BackgroundColor3 = theme[e.bg] }):Play()
+        end
+    end)
+    return b
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            local c
+            c = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    c:Disconnect()
+                end
+            end)
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local CARD_H = 40
+local OFFSCREEN = UDim2.new(0, 340, 0, 0)
+
+local notifHolder = make("Frame", {
+    Name = "Notifications",
+    AnchorPoint = Vector2.new(1, 1),
+    Position = UDim2.new(1, -14, 1, -14),
+    Size = UDim2.new(0, 300, 0, 420),
+    BackgroundTransparency = 1,
+}, screenGui)
+make("UIListLayout", {
+    Padding = UDim.new(0, 0),
+    VerticalAlignment = Enum.VerticalAlignment.Bottom,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, notifHolder)
+
+local activeNotifs = {}
+local notifOrder = 0
+
+local function dismissNotif(entry)
+    if entry.dead then return end
+    entry.dead = true
+    local i = table.find(activeNotifs, entry)
+    if i then table.remove(activeNotifs, i) end
+
+    TweenService:Create(entry.card, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Position = OFFSCREEN,
+    }):Play()
+    task.delay(0.15, function()
+        if entry.wrapper.Parent then
+            TweenService:Create(entry.wrapper, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+                Size = UDim2.new(1, 0, 0, 0),
+            }):Play()
+        end
+    end)
+    task.delay(0.4, function()
+        if entry.wrapper then entry.wrapper:Destroy() end
+    end)
+end
+
+local function notify(text, duration)
+    duration = duration or 3
+    notifOrder += 1
+
+    local wrapper = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 0),
+        BackgroundTransparency = 1,
+        LayoutOrder = notifOrder,
+    }, notifHolder)
+
+    local card = make("Frame", {
+        Size = UDim2.new(1, 0, 0, CARD_H),
+        Position = OFFSCREEN,
+        BorderSizePixel = 0,
+    }, wrapper)
+    corner(card, 8)
+    local cardGrad = make("UIGradient", { Enabled = false }, card)
+    themed(card, { bg = "TopBar", cap = 0.35, grad = cardGrad })
+
+    local msgLabel = make("TextLabel", {
+        Text = text,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 13,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, -20, 1, -6),
+        Position = UDim2.new(0, 10, 0, 0),
+    }, card)
+    themed(msgLabel, { text = "Text" })
+
+    local clickBtn = make("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0),
+        ZIndex = 3,
+    }, card)
+
+    local stroke = make("UIStroke", { Thickness = 1 }, card)
+    themed(stroke, { stroke = "Accent" })
+
+    local bar = make("Frame", {
+        Size = UDim2.new(1, -20, 0, 2),
+        Position = UDim2.new(0, 10, 1, -4),
+        BorderSizePixel = 0,
+    }, card)
+    themed(bar, { bg = "Accent" })
+
+    local entry = { wrapper = wrapper, card = card }
+    table.insert(activeNotifs, entry)
+    if #activeNotifs > 6 then dismissNotif(activeNotifs[1]) end
+
+    clickBtn.MouseButton1Click:Connect(function() dismissNotif(entry) end)
+
+    TweenService:Create(wrapper, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.new(1, 0, 0, CARD_H + 6),
+    }):Play()
+    TweenService:Create(card, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Position = UDim2.new(0, 0, 0, 0),
+    }):Play()
+    TweenService:Create(bar, TweenInfo.new(duration, Enum.EasingStyle.Linear), {
+        Size = UDim2.new(0, 0, 0, 2),
+    }):Play()
+
+    task.delay(duration, function() dismissNotif(entry) end)
+end
+
+local PAGE_POS = UDim2.new(0, 8, 0, 72)
+
+local main = make("CanvasGroup", {
+    Name = "Main",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.new(0, settings.GuiWidth, 0, settings.GuiHeight),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    GroupTransparency = 1,
+    Visible = false,
+}, screenGui)
+corner(main, 10)
+local mainScale = make("UIScale", { Scale = 0.92 }, main)
+
+bgFrame = make("Frame", {
+    Name = "Backdrop",
+    Size = UDim2.new(1, 0, 1, 0),
+    BorderSizePixel = 0,
+    ZIndex = 0,
+}, main)
+themed(bgFrame, { bg = "Background" })
+bgGradient = make("UIGradient", { Enabled = false }, bgFrame)
+
+bgImage = make("ImageLabel", {
+    Name = "BackgroundImage",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    ScaleType = Enum.ScaleType.Stretch,
+    Image = "",
+    Visible = false,
+    ZIndex = 0,
+}, main)
+
+local topBar = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 32),
+    BorderSizePixel = 0,
+}, main)
+themed(topBar, { bg = "TopBar" })
+
+local titleIcon = make("ImageLabel", {
+    Name = "TitleIcon",
+    Size = UDim2.new(0, 20, 0, 20),
+    Position = UDim2.new(0, 10, 0.5, -10),
+    BackgroundTransparency = 1,
+    ScaleType = Enum.ScaleType.Fit,
+    Image = "rbxthumb://type=Asset&id=15330618083&w=150&h=150",
+}, topBar)
+
+local titleHolder = make("Frame", {
+    Size = UDim2.new(1, -90, 1, 0),
+    Position = UDim2.new(0, 36, 0, 0),
+    BackgroundTransparency = 1,
+}, topBar)
+make("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    VerticalAlignment = Enum.VerticalAlignment.Center,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    Padding = UDim.new(0, 6),
+}, titleHolder)
+
+local title = label("Painter Hub", titleHolder, UDim2.new(0, 0, 0, 20), nil, 14)
+title.Font = Enum.Font.GothamBold
+title.AutomaticSize = Enum.AutomaticSize.X
+title.LayoutOrder = 1
+
+local versionLabel = label(VERSION, titleHolder, UDim2.new(0, 0, 0, 20), nil, 12, "SubText")
+versionLabel.AutomaticSize = Enum.AutomaticSize.X
+versionLabel.TextTransparency = 0.35
+versionLabel.LayoutOrder = 2
+
+makeDraggable(topBar, main)
+
+local hideBtn = button("-", "Element", topBar, UDim2.new(0, 28, 0, 22), UDim2.new(1, -36, 0, 5))
+hideBtn.TextSize = 18
+
+local tabBar = make("Frame", {
+    Size = UDim2.new(1, -16, 0, 28),
+    Position = UDim2.new(0, 8, 0, 38),
+    BackgroundTransparency = 1,
+}, main)
+make("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    Padding = UDim.new(0, 6),
+}, tabBar)
+
+local pages, tabButtons = {}, {}
+local currentPage = nil
+local refreshScripts, resetEditor, updateSaveTarget
+local editingName, editingFolder, currentFolder
+
+local function showPage(name)
+    for pageName, page in pairs(pages) do
+        if pageName == name then
+            if currentPage ~= name then
+                page.Visible = true
+                page.GroupTransparency = 1
+                page.Position = PAGE_POS + UDim2.new(0, 0, 0, 12)
+                TweenService:Create(page, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                    GroupTransparency = 0,
+                    Position = PAGE_POS,
+                }):Play()
+            end
+        else
+            page.Visible = false
+        end
+    end
+    currentPage = name
+    for tabName, btn in pairs(tabButtons) do
+        setRole(btn, (tabName == name) and "Accent" or "Element")
+    end
+end
+
+local function addTab(name, onSelect)
+    local btn = button(name, "Element", tabBar, UDim2.new(0, 96, 1, 0))
+    tabButtons[name] = btn
+    local page = make("CanvasGroup", {
+        Size = UDim2.new(1, -16, 1, -80),
+        Position = PAGE_POS,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, main)
+    pages[name] = page
+    btn.MouseButton1Click:Connect(function()
+        if onSelect then onSelect() end
+        showPage(name)
+    end)
+    return page
+end
+
+local function makeScrollPage(page)
+    local sf = make("ScrollingFrame", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, page)
+    make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+    make("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 4) }, sf)
+    themed(sf, { scroll = "Accent" })
+    return sf
+end
+
+local orders = {}
+local function nextOrder(scroll)
+    orders[scroll] = (orders[scroll] or 0) + 1
+    return orders[scroll]
+end
+
+local function newRow(scroll, height)
+    local row = make("Frame", {
+        Size = UDim2.new(1, 0, 0, height),
+        LayoutOrder = nextOrder(scroll),
+        BorderSizePixel = 0,
+    }, scroll)
+    corner(row, 6)
+    themed(row, { bg = "Element" })
+    return row
+end
+
+local function header(scroll, text)
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(scroll),
+    }, scroll)
+    local l = label(text, f, UDim2.new(1, 0, 1, 0), UDim2.new(0, 2, 0, 0), 12, "SubText")
+    l.Font = Enum.Font.GothamBold
+end
+
+local scriptsPage = addTab("Scripts", function() refreshScripts() end)
+local editorPage = addTab("Add Script", function()
+    if editingName then resetEditor() end
+    updateSaveTarget()
+end)
+local themePage = addTab("Theme")
+local settingsPage = addTab("Settings")
+
+local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+local function menuHint()
+    if isMobile then
+        return "Tap the Painter Hub button to open the menu"
+    end
+    return "Press [" .. tostring(settings.Keybind) .. "] to open the menu"
+end
+
+local isOpen = false
+local animToken = 0
+
+local function setOpen(state, silent)
+    isOpen = state
+    animToken += 1
+    local mine = animToken
+    if state then
+        main.Visible = true
+        TweenService:Create(main, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            GroupTransparency = 0,
+        }):Play()
+        TweenService:Create(mainScale, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Scale = 1,
+        }):Play()
+    else
+        local t = TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            GroupTransparency = 1,
+        })
+        t.Completed:Connect(function()
+            if mine == animToken then main.Visible = false end
+        end)
+        t:Play()
+        TweenService:Create(mainScale, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Scale = 0.92,
+        }):Play()
+        if not silent then notify(menuHint(), 3.5) end
+    end
+end
+
+local function toggleOpen() setOpen(not isOpen) end
+
+hideBtn.MouseButton1Click:Connect(function() setOpen(false) end)
+
+local binding = false
+connect(UserInputService.InputBegan, function(input, processed)
+    if binding or processed then return end
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        local ok, key = pcall(function() return Enum.KeyCode[settings.Keybind] end)
+        if ok and key and input.KeyCode == key then toggleOpen() end
+    end
+end)
+
+if isMobile then
+    local mobileBtn = button("PH", "Accent", screenGui, UDim2.new(0, 46, 0, 46), UDim2.new(0, 12, 0.5, -23))
+    mobileBtn.TextSize = 16
+    mobileBtn.Font = Enum.Font.GothamBold
+    mobileBtn:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 23)
+    mobileBtn.MouseButton1Click:Connect(toggleOpen)
+end
+
+local function openDialog(width, height)
+    local overlay = make("Frame", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 1,
+        ZIndex = 20,
+        Active = true,
+    }, main)
+
+    local box = make("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.new(0, width, 0, height),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        BorderSizePixel = 0,
+        ZIndex = 21,
+    }, overlay)
+    corner(box, 8)
+    local boxGrad = make("UIGradient", { Enabled = false }, box)
+    themed(box, { bg = "TopBar", cap = 0.35, grad = boxGrad })
+    themed(make("UIStroke", { Thickness = 1 }, box), { stroke = "Accent" })
+    local boxScale = make("UIScale", { Scale = 0.85 }, box)
+
+    TweenService:Create(overlay, TweenInfo.new(0.2), { BackgroundTransparency = 0.5 }):Play()
+    TweenService:Create(boxScale, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+    local closing = false
+    local function close(cb)
+        if closing then return end
+        closing = true
+        TweenService:Create(overlay, TweenInfo.new(0.15), { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(boxScale, TweenInfo.new(0.15), { Scale = 0.85 }):Play()
+        task.delay(0.17, function()
+            overlay:Destroy()
+            if cb then cb() end
+        end)
+    end
+
+    return box, close
+end
+
+local function confirm(text, onYes)
+    local box, close = openDialog(340, 120)
+
+    local msg = label(text, box, UDim2.new(1, -24, 0, 60), UDim2.new(0, 12, 0, 8), 14)
+    msg.TextWrapped = true
+    msg.TextXAlignment = Enum.TextXAlignment.Center
+
+    local yes = button("Yes", "Red", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, -110, 1, -40))
+    local no = button("No", "Element", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, 10, 1, -40))
+
+    yes.MouseButton1Click:Connect(function() close(onYes) end)
+    no.MouseButton1Click:Connect(function() close() end)
+end
+
+label("Script name:", editorPage, UDim2.new(0, 90, 0, 28), UDim2.new(0, 0, 0, 0))
+local nameBox = make("TextBox", {
+    PlaceholderText = "My Script",
+    Text = "",
+    Font = Enum.Font.Gotham,
+    TextSize = 13,
+    BorderSizePixel = 0,
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Size = UDim2.new(1, -92, 0, 28),
+    Position = UDim2.new(0, 90, 0, 0),
+}, editorPage)
+corner(nameBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, nameBox)
+themed(nameBox, { bg = "Element", text = "Text", placeholder = "SubText" })
+
+local codeScroll = make("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 1, -76),
+    Position = UDim2.new(0, 0, 0, 36),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 10,
+    VerticalScrollBarInset = Enum.ScrollBarInset.Always,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+}, editorPage)
+corner(codeScroll, 6)
+themed(codeScroll, { bg = "Element", scroll = "Accent" })
+
+local codeBox = make("TextBox", {
+    PlaceholderText = "-- Paste or write your script here",
+    Text = "",
+    Font = Enum.Font.Code,
+    TextSize = 13,
+    BackgroundTransparency = 1,
+    ClearTextOnFocus = false,
+    MultiLine = true,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Size = UDim2.new(1, -10, 0, 0),
+    Position = UDim2.new(0, 4, 0, 0),
+}, codeScroll)
+themed(codeBox, { text = "Text", placeholder = "SubText" })
+
+local function updateEditorSize()
+    local height = math.max(codeBox.TextBounds.Y + 16, codeScroll.AbsoluteWindowSize.Y)
+    codeBox.Size = UDim2.new(1, -10, 0, height)
+    codeScroll.CanvasSize = UDim2.new(0, 0, 0, height)
+end
+updateEditorSize()
+codeBox:GetPropertyChangedSignal("TextBounds"):Connect(updateEditorSize)
+codeBox:GetPropertyChangedSignal("Text"):Connect(updateEditorSize)
+codeScroll:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(updateEditorSize)
+
+connect(UserInputService.InputChanged, function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
+    if not isOpen or not editorPage.Visible then return end
+
+    local mouse = UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
+    local pos, size = codeScroll.AbsolutePosition, codeScroll.AbsoluteSize
+    if mouse.X < pos.X or mouse.X > pos.X + size.X or mouse.Y < pos.Y or mouse.Y > pos.Y + size.Y then
+        return
+    end
+
+    local before = codeScroll.CanvasPosition.Y
+    local wheel = input.Position.Z
+    task.spawn(function()
+        task.wait()
+        if codeScroll.CanvasPosition.Y ~= before then return end
+        local maxY = math.max(codeScroll.AbsoluteCanvasSize.Y - codeScroll.AbsoluteWindowSize.Y, 0)
+        codeScroll.CanvasPosition = Vector2.new(0, math.clamp(before - wheel * 48, 0, maxY))
+    end)
+end)
+
+local function keepCaretVisible()
+    local cursor = codeBox.CursorPosition
+    if cursor < 1 or codeBox.AbsoluteSize.X <= 0 then return end
+
+    local bounds = Vector2.new(codeBox.AbsoluteSize.X, 100000)
+    local upToCaret = codeBox.Text:sub(1, cursor - 1) .. "x"
+    local caretBottom = TextService:GetTextSize(upToCaret, codeBox.TextSize, codeBox.Font, bounds).Y
+    local lineHeight = TextService:GetTextSize("x", codeBox.TextSize, codeBox.Font, bounds).Y
+
+    local top = codeScroll.CanvasPosition.Y
+    local height = codeScroll.AbsoluteWindowSize.Y
+    if caretBottom - lineHeight < top then
+        codeScroll.CanvasPosition = Vector2.new(0, math.max(caretBottom - lineHeight, 0))
+    elseif caretBottom > top + height then
+        codeScroll.CanvasPosition = Vector2.new(0, caretBottom - height)
+    end
+end
+
+codeBox:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+    task.delay(0.03, keepCaretVisible)
+end)
+
+local saveBtn = button("Save", "Green", editorPage, UDim2.new(0, 100, 0, 30), UDim2.new(0, 0, 1, -32))
+local cancelBtn = button("Clear / Cancel", "Element", editorPage, UDim2.new(0, 120, 0, 30), UDim2.new(0, 108, 1, -32))
+local saveTargetLabel = label("", editorPage, UDim2.new(1, -240, 0, 30), UDim2.new(0, 236, 1, -32), 12, "SubText")
+
+function updateSaveTarget()
+    saveTargetLabel.Text = "Saves to: " .. folderDisplay(editingName and editingFolder or currentFolder)
+end
+
+function resetEditor()
+    editingName = nil
+    editingFolder = nil
+    nameBox.Text = ""
+    codeBox.Text = ""
+    tabButtons["Add Script"].Text = "Add Script"
+    updateSaveTarget()
+end
+
+local function openEditor(name, folder)
+    if name then
+        editingName = name
+        editingFolder = folder
+        nameBox.Text = name
+        local ok, content = pcall(readfile, scriptPath(name, folder))
+        codeBox.Text = ok and content or ""
+        tabButtons["Add Script"].Text = "Edit Script"
+        updateSaveTarget()
+    else
+        resetEditor()
+    end
+    showPage("Add Script")
+end
+
+cancelBtn.MouseButton1Click:Connect(function()
+    resetEditor()
+    refreshScripts()
+    showPage("Scripts")
+end)
+
+saveBtn.MouseButton1Click:Connect(function()
+    local name = sanitizeName(nameBox.Text)
+    if name == "" then
+        notify("Please enter a valid script name.")
+        return
+    end
+    if codeBox.Text == "" then
+        notify("The script is empty.")
+        return
+    end
+    ensureFolders()
+    local targetFolder = editingName and editingFolder or currentFolder
+    if name ~= editingName and isfile(scriptPath(name, targetFolder)) then
+        notify('A script named "' .. name .. '" already exists.')
+        return
+    end
+    local ok, err = pcall(writefile, scriptPath(name, targetFolder), codeBox.Text)
+    if not ok then
+        notify("Failed to save: " .. tostring(err), 4)
+        return
+    end
+
+    local order = getOrder(targetFolder)
+    if editingName and editingName ~= name then
+        pcall(delfile, scriptPath(editingName, targetFolder))
+        local index = table.find(order, editingName)
+        if index then order[index] = name else table.insert(order, name) end
+    elseif not editingName and not table.find(order, name) then
+        table.insert(order, name)
+    end
+    saveSoon()
+
+    notify('Saved "' .. name .. '"')
+    resetEditor()
+    refreshScripts()
+    showPage("Scripts")
+end)
+
+local scriptList = makeScrollPage(scriptsPage)
+scriptList.Position = UDim2.new(0, 0, 0, 68)
+scriptList.Size = UDim2.new(1, 0, 1, -68)
+
+local pathBar = make("Frame", {
+    Size = UDim2.new(1, -8, 0, 28),
+    BackgroundTransparency = 1,
+}, scriptsPage)
+local backBtn = button("Back", "Element", pathBar, UDim2.new(0, 64, 0, 26), UDim2.new(0, 0, 0, 1))
+local pathLabel = label("Scripts", pathBar, UDim2.new(1, -190, 1, 0), UDim2.new(0, 4, 0, 0), 13, "SubText")
+local newFolderBtn = button("+ Folder", "Accent", pathBar, UDim2.new(0, 90, 0, 26), UDim2.new(1, -90, 0, 1))
+
+local searchBox = make("TextBox", {
+    PlaceholderText = "Search scripts and folders...",
+    Text = "",
+    Font = Enum.Font.Gotham,
+    TextSize = 13,
+    BorderSizePixel = 0,
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Size = UDim2.new(1, -8, 0, 28),
+    Position = UDim2.new(0, 0, 0, 32),
+}, scriptsPage)
+corner(searchBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, searchBox)
+themed(searchBox, { bg = "Element", text = "Text", placeholder = "SubText" })
+
+local emptyLabel = label("", scriptsPage, UDim2.new(1, 0, 0, 40), UDim2.new(0, 4, 0, 76), 13, "SubText")
+emptyLabel.Visible = false
+
+local function executeScript(name, folder)
+    local ok, src = pcall(readfile, scriptPath(name, folder))
+    if not ok then
+        notify("Could not read " .. name)
+        return
+    end
+    local fn, compileErr = loadstring(src)
+    if not fn then
+        notify("Syntax error: " .. tostring(compileErr):sub(1, 60), 5)
+        warn("[PainterHub] Syntax error in " .. name .. ": " .. tostring(compileErr))
+        return
+    end
+    task.spawn(function()
+        local runOk, runErr = pcall(fn)
+        if runOk then
+            notify('Executed "' .. name .. '"')
+        else
+            notify("Runtime error: " .. tostring(runErr):sub(1, 60), 5)
+            warn("[PainterHub] Runtime error in " .. name .. ": " .. tostring(runErr))
+        end
+    end)
+end
+
+local RAINBOW = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
+    ColorSequenceKeypoint.new(1 / 6, Color3.fromRGB(255, 255, 0)),
+    ColorSequenceKeypoint.new(2 / 6, Color3.fromRGB(0, 255, 0)),
+    ColorSequenceKeypoint.new(3 / 6, Color3.fromRGB(0, 255, 255)),
+    ColorSequenceKeypoint.new(4 / 6, Color3.fromRGB(0, 0, 255)),
+    ColorSequenceKeypoint.new(5 / 6, Color3.fromRGB(255, 0, 255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 0)),
+})
+
+local function createSlider(parent, pos, size, min, max, initial, onChange, rainbow)
+    local track = make("Frame", {
+        Position = pos,
+        Size = size,
+        BorderSizePixel = 0,
+        Active = true,
+    }, parent)
+    corner(track, 4)
+
+    local fill = make("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0 }, track)
+    corner(fill, 4)
+
+    if rainbow then
+        track.BackgroundColor3 = Color3.new(1, 1, 1)
+        make("UIGradient", { Color = RAINBOW }, track)
+        fill.Visible = false
+    else
+        themed(track, { bg = "Background" })
+        themed(fill, { bg = "Accent" })
+    end
+
+    local knob = make("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.new(0, 14, 0, 14),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+        ZIndex = 2,
+    }, track)
+    corner(knob, 7)
+    make("UIStroke", { Color = Color3.fromRGB(30, 30, 40), Thickness = 1 }, knob)
+
+    local value = math.clamp(initial, min, max)
+    local function render()
+        local a = (value - min) / (max - min)
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, 0, 0.5, 0)
+    end
+
+    local api = {}
+    function api.Set(v)
+        value = math.clamp(v, min, max)
+        render()
+    end
+
+    local dragging, scrollParent = false, nil
+    local function update(x)
+        local w = track.AbsoluteSize.X
+        if w <= 0 then return end
+        local a = math.clamp((x - track.AbsolutePosition.X) / w, 0, 1)
+        value = min + (max - min) * a
+        render()
+        onChange(value)
+    end
+
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            scrollParent = track:FindFirstAncestorOfClass("ScrollingFrame")
+            if scrollParent then scrollParent.ScrollingEnabled = false end
+            update(input.Position.X)
+        end
+    end)
+    local moveConn = connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input.Position.X)
+        end
+    end)
+    local endConn = connect(UserInputService.InputEnded, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            if scrollParent then scrollParent.ScrollingEnabled = true end
+        end
+    end)
+    track.Destroying:Connect(function()
+        moveConn:Disconnect()
+        endConn:Disconnect()
+    end)
+
+    render()
+    return api
+end
+
+local function createToggleRow(scroll, text, initial, onChange)
+    local row = newRow(scroll, 36)
+    label(text, row, UDim2.new(1, -120, 1, 0), UDim2.new(0, 10, 0, 0))
+    local state = initial
+    local btn = button(state and "ON" or "OFF", state and "Green" or "Red", row,
+        UDim2.new(0, 90, 0, 26), UDim2.new(1, -100, 0, 5))
+    local api = {}
+    function api.Set(v)
+        state = v
+        btn.Text = v and "ON" or "OFF"
+        setRole(btn, v and "Green" or "Red")
+    end
+    btn.MouseButton1Click:Connect(function()
+        api.Set(not state)
+        onChange(state)
+    end)
+    return api
+end
+
+local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
+local function deg(v) return math.floor(v + 0.5) .. "°" end
+
+local function createSliderRow(scroll, titleText, min, max, initial, fmt, onChange)
+    local row = newRow(scroll, 48)
+    local lbl = label(titleText .. ": " .. fmt(initial), row, UDim2.new(1, -20, 0, 18), UDim2.new(0, 10, 0, 6))
+    local slider = createSlider(row, UDim2.new(0, 10, 0, 32), UDim2.new(1, -20, 0, 10), min, max, initial,
+        function(v)
+            lbl.Text = titleText .. ": " .. fmt(v)
+            onChange(v)
+        end)
+    local api = {}
+    function api.Set(v)
+        slider.Set(v)
+        lbl.Text = titleText .. ": " .. fmt(v)
+    end
+    return api
+end
+
+local function createColorPicker(scroll, titleText, initialHex, onChange)
+    local row = newRow(scroll, 114)
+    label(titleText, row, UDim2.new(1, -140, 0, 20), UDim2.new(0, 10, 0, 6))
+
+    local swatch = make("Frame", {
+        Size = UDim2.new(0, 24, 0, 24),
+        Position = UDim2.new(1, -34, 0, 6),
+        BorderSizePixel = 0,
+    }, row)
+    corner(swatch, 6)
+
+    local hexBox = make("TextBox", {
+        Size = UDim2.new(0, 80, 0, 24),
+        Position = UDim2.new(1, -122, 0, 6),
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        Text = "",
+        ClearTextOnFocus = false,
+        BorderSizePixel = 0,
+    }, row)
+    corner(hexBox, 6)
+    themed(hexBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+
+    local h, s, v = (fromHex(initialHex) or Color3.new(1, 1, 1)):ToHSV()
+    local hs, ss, vs
+
+    local function refresh()
+        local c = Color3.fromHSV(h, s, v)
+        swatch.BackgroundColor3 = c
+        hexBox.Text = "#" .. toHex(c)
+    end
+    local function changed()
+        refresh()
+        onChange(toHex(Color3.fromHSV(h, s, v)))
+    end
+
+    local labelsY = { 40, 62, 84 }
+    local names = { "Hue", "Sat", "Val" }
+    for i = 1, 3 do
+        label(names[i], row, UDim2.new(0, 34, 0, 14), UDim2.new(0, 10, 0, labelsY[i] - 2), 11, "SubText")
+    end
+    hs = createSlider(row, UDim2.new(0, 46, 0, 42), UDim2.new(1, -58, 0, 10), 0, 1, h, function(x) h = x; changed() end, true)
+    ss = createSlider(row, UDim2.new(0, 46, 0, 64), UDim2.new(1, -58, 0, 10), 0, 1, s, function(x) s = x; changed() end)
+    vs = createSlider(row, UDim2.new(0, 46, 0, 86), UDim2.new(1, -58, 0, 10), 0, 1, v, function(x) v = x; changed() end)
+
+    hexBox.FocusLost:Connect(function()
+        local c = fromHex(hexBox.Text)
+        if c then
+            h, s, v = c:ToHSV()
+            hs.Set(h); ss.Set(s); vs.Set(v)
+            changed()
+        else
+            refresh()
+        end
+    end)
+
+    refresh()
+
+    local api = {}
+    function api.Set(hex)
+        local c = fromHex(hex)
+        if c then
+            h, s, v = c:ToHSV()
+            hs.Set(h); ss.Set(s); vs.Set(v)
+            refresh()
+        end
+    end
+    return api
+end
+
+local function thumb(id)
+    return "rbxthumb://type=Asset&id=" .. id .. "&w=150&h=150"
+end
+
+local FOLDER_ICON = thumb(8756129246)
+local GRIP_ICON = thumb(1365082797)
+
+local function chooseDestination(current, onPick)
+    local box, close = openDialog(320, 250)
+    label("Move to...", box, UDim2.new(1, -24, 0, 20), UDim2.new(0, 12, 0, 10), 14)
+
+    local list = make("ScrollingFrame", {
+        Size = UDim2.new(1, -24, 1, -92),
+        Position = UDim2.new(0, 12, 0, 36),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, box)
+    make("UIListLayout", { Padding = UDim.new(0, 4) }, list)
+    themed(list, { scroll = "Accent" })
+
+    local count = 0
+    local function addOption(text, folder)
+        count += 1
+        local b = button(text, "Element", list, UDim2.new(1, -8, 0, 28))
+        b.MouseButton1Click:Connect(function()
+            close(function() onPick(folder) end)
+        end)
+    end
+
+    if current ~= nil then addOption("Scripts (main folder)", nil) end
+    for _, folderName in ipairs(orderedFolders()) do
+        if folderName ~= current then addOption(folderName, folderName) end
+    end
+    if count == 0 then
+        label("No other folders yet. Create one first.", list, UDim2.new(1, 0, 0, 24), nil, 13, "SubText")
+    end
+
+    local cancel = button("Cancel", "Element", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, -50, 1, -40))
+    cancel.MouseButton1Click:Connect(function() close() end)
+end
+
+local function moveScript(name, fromFolder)
+    chooseDestination(fromFolder, function(dest)
+        if dest == fromFolder then return end
+        if isfile(scriptPath(name, dest)) then
+            notify('"' .. name .. '" already exists there.', 4)
+            return
+        end
+        local ok, content = pcall(readfile, scriptPath(name, fromFolder))
+        if not ok then
+            notify("Could not read " .. name)
+            return
+        end
+        if not pcall(writefile, scriptPath(name, dest), content) then
+            notify("Couldn't move the script", 4)
+            return
+        end
+        pcall(delfile, scriptPath(name, fromFolder))
+        removeFromOrder(fromFolder, name)
+        table.insert(getOrder(dest), name)
+        saveSoon()
+        notify('Moved "' .. name .. '" to ' .. folderDisplay(dest))
+        refreshScripts()
+    end)
+end
+
+local function promptFolderName()
+    local box, close = openDialog(340, 130)
+    label("New folder name", box, UDim2.new(1, -24, 0, 20), UDim2.new(0, 12, 0, 10), 14)
+
+    local input = make("TextBox", {
+        PlaceholderText = "Folder name",
+        Text = "",
+        Font = Enum.Font.Gotham,
+        TextSize = 13,
+        BorderSizePixel = 0,
+        ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Size = UDim2.new(1, -24, 0, 28),
+        Position = UDim2.new(0, 12, 0, 38),
+    }, box)
+    corner(input, 6)
+    make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, input)
+    themed(input, { bg = "Element", text = "Text", placeholder = "SubText" })
+
+    local create = button("Create", "Green", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, -110, 1, -40))
+    local cancel = button("Cancel", "Element", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, 10, 1, -40))
+
+    create.MouseButton1Click:Connect(function()
+        local name = sanitizeName(input.Text)
+        if name == "" then
+            notify("Please enter a valid folder name.")
+            return
+        end
+        local checked, exists = pcall(isfolder, folderPath(name))
+        if checked and exists then
+            notify('A folder named "' .. name .. '" already exists.')
+            return
+        end
+        if not pcall(makefolder, folderPath(name)) then
+            notify("Couldn't create the folder", 4)
+            return
+        end
+        close(function()
+            notify('Created folder "' .. name .. '"')
+            refreshScripts()
+        end)
+    end)
+    cancel.MouseButton1Click:Connect(function() close() end)
+end
+
+local function openFolderColorDialog(folderName)
+    local box, close = openDialog(340, 214)
+    label("Folder color: " .. folderName, box, UDim2.new(1, -24, 0, 20), UDim2.new(0, 12, 0, 10), 14)
+
+    local holder = make("Frame", {
+        Size = UDim2.new(1, -24, 0, 114),
+        Position = UDim2.new(0, 12, 0, 36),
+        BackgroundTransparency = 1,
+    }, box)
+    local picker = createColorPicker(holder, "Color", settings.FolderColors[folderName] or "FFFFFF", function(hex)
+        settings.FolderColors[folderName] = hex
+        saveSoon()
+    end)
+
+    local reset = button("Reset to white", "Element", box, UDim2.new(0, 120, 0, 30), UDim2.new(0.5, -126, 1, -40))
+    local done = button("Done", "Accent", box, UDim2.new(0, 100, 0, 30), UDim2.new(0.5, 6, 1, -40))
+
+    reset.MouseButton1Click:Connect(function()
+        settings.FolderColors[folderName] = nil
+        picker.Set("FFFFFF")
+        saveSoon()
+    end)
+    done.MouseButton1Click:Connect(function() close(refreshScripts) end)
+end
+
+local function deleteFolder(name)
+    if not delfolder then
+        notify("Your executor doesn't support folder deletion.", 4)
+        return false
+    end
+
+    for _, scriptName in ipairs(listScripts(name)) do
+        local path = scriptPath(scriptName, name)
+
+        if isfile(path) then
+            local ok, err = pcall(delfile, path)
+
+            if not ok or isfile(path) then
+                notify("Failed to delete script: " .. scriptName, 4)
+                return false
+            end
+        end
+    end
+
+    local ok, err = pcall(delfolder, folderPath(name))
+
+    if not ok then
+        notify("Failed to delete folder: " .. tostring(err), 4)
+        return false
+    end
+
+    settings.ScriptOrder[name] = nil
+    settings.FolderColors[name] = nil
+    removeFromOrderKey(FOLDERS_KEY, name)
+    saveSoon()
+
+    return true
+end
+
+local function startReorder(orderKey, entries, entry, base)
+    scriptList.ScrollingEnabled = false
+    local stroke = make("UIStroke", { Thickness = 1.5 }, entry.row)
+    themed(stroke, { stroke = "Accent" })
+
+    local moveConn, endConn
+
+    moveConn = connect(UserInputService.InputChanged, function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        local y = input.Position.Y
+        local index = 1
+        for _, other in ipairs(entries) do
+            if other ~= entry then
+                local center = other.row.AbsolutePosition.Y + other.row.AbsoluteSize.Y / 2
+                if center < y then index += 1 end
+            end
+        end
+        local current = table.find(entries, entry)
+        if index ~= current then
+            table.remove(entries, current)
+            table.insert(entries, index, entry)
+            for i, e in ipairs(entries) do
+                e.row.LayoutOrder = base + i
+            end
+        end
+    end)
+
+    endConn = connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        moveConn:Disconnect()
+        endConn:Disconnect()
+        scriptList.ScrollingEnabled = true
+        stroke:Destroy()
+
+        local order = orderList(orderKey)
+        table.clear(order)
+        for _, e in ipairs(entries) do table.insert(order, e.name) end
+        saveSoon()
+    end)
+end
+
+local function addGrip(row, orderKey, entries, entry, base)
+    local grip = label("≡", row, UDim2.new(0, 20, 0, 20), UDim2.new(0, 6, 0.5, -10), 20, "SubText")
+    grip.TextXAlignment = Enum.TextXAlignment.Center
+    grip.Visible = false
+
+    local handle = make("ImageButton", {
+        Size = UDim2.new(0, 20, 0, 20),
+        Position = UDim2.new(0, 6, 0.5, -10),
+        BackgroundTransparency = 1,
+        Image = GRIP_ICON,
+    }, row)
+    task.delay(2, function()
+        if handle.Parent and not handle.IsLoaded then grip.Visible = true end
+    end)
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            startReorder(orderKey, entries, entry, base)
+        end
+    end)
+end
+
+local function clearSearch()
+    if searchBox.Text ~= "" then searchBox.Text = "" end
+end
+
+local function buildFolderRow(folderName, entries, base, hits, reorderable)
+    local height = hits and 46 or 36
+    local buttonY = (height - 26) / 2
+    local row = newRow(scriptList, height)
+    local entry = { row = row, name = folderName }
+    table.insert(entries, entry)
+
+    local iconX = reorderable and 30 or 8
+    local nameX = iconX + 30
+    if reorderable then addGrip(row, FOLDERS_KEY, entries, entry, base) end
+
+    make("ImageLabel", {
+        Size = UDim2.new(0, 22, 0, 22),
+        Position = UDim2.new(0, iconX, 0.5, -11),
+        BackgroundTransparency = 1,
+        Image = FOLDER_ICON,
+        ImageColor3 = fromHex(settings.FolderColors[folderName]) or Color3.new(1, 1, 1),
+    }, row)
+
+    local nameLabel = label(
+        folderName, row,
+        hits and UDim2.new(1, -(nameX + 178), 0, 20) or UDim2.new(1, -(nameX + 178), 1, 0),
+        UDim2.new(0, nameX, 0, hits and 4 or 0)
+    )
+    nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+    if hits then
+        local shown = table.concat(hits, ", ", 1, math.min(#hits, 3))
+        if #hits > 3 then shown = shown .. " +" .. (#hits - 3) .. " more" end
+        local sub = label("Contains: " .. shown, row,
+            UDim2.new(1, -(nameX + 178), 0, 16), UDim2.new(0, nameX, 0, 25), 11, "SubText")
+        sub.TextTruncate = Enum.TextTruncate.AtEnd
+    end
+
+    local open = button("Open", "Accent", row, UDim2.new(0, 52, 0, 26), UDim2.new(1, -172, 0, buttonY))
+    local colorBtn = button("Color", "Blue", row, UDim2.new(0, 52, 0, 26), UDim2.new(1, -116, 0, buttonY))
+    local del = button("Delete", "Red", row, UDim2.new(0, 54, 0, 26), UDim2.new(1, -60, 0, buttonY))
+
+    open.MouseButton1Click:Connect(function()
+        currentFolder = folderName
+        clearSearch()
+        refreshScripts()
+    end)
+    colorBtn.MouseButton1Click:Connect(function() openFolderColorDialog(folderName) end)
+    del.MouseButton1Click:Connect(function()
+        local count = #listScripts(folderName)
+        local text = 'Are you sure you want to delete the "' .. folderName .. '" folder?'
+        if count > 0 then
+            text = text .. " The " .. count .. " script(s) inside will be deleted too."
+        end
+        confirm(text, function()
+            if deleteFolder(folderName) then
+                notify('Deleted folder "' .. folderName .. '"')
+                refreshScripts()
+            end
+        end)
+    end)
+end
+
+local function buildScriptRow(name, folder, entries, base, reorderable)
+    local row = newRow(scriptList, 36)
+    local entry = { row = row, name = name }
+    table.insert(entries, entry)
+
+    if reorderable then addGrip(row, folder or ROOT_KEY, entries, entry, base) end
+
+    local nameX = reorderable and 32 or 10
+    local nameLabel = label(name, row, UDim2.new(1, -(nameX + 234), 1, 0), UDim2.new(0, nameX, 0, 0))
+    nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+    local exec = button("Execute", "Green", row, UDim2.new(0, 62, 0, 26), UDim2.new(1, -226, 0, 5))
+    local edit = button("Edit", "Blue", row, UDim2.new(0, 44, 0, 26), UDim2.new(1, -160, 0, 5))
+    local move = button("Move", "Orange", row, UDim2.new(0, 48, 0, 26), UDim2.new(1, -112, 0, 5))
+    local del = button("Delete", "Red", row, UDim2.new(0, 54, 0, 26), UDim2.new(1, -60, 0, 5))
+
+    exec.MouseButton1Click:Connect(function() executeScript(name, folder) end)
+    edit.MouseButton1Click:Connect(function() openEditor(name, folder) end)
+    move.MouseButton1Click:Connect(function() moveScript(name, folder) end)
+    del.MouseButton1Click:Connect(function()
+        confirm('Are you sure you want to delete "' .. name .. '" script?', function()
+            pcall(delfile, scriptPath(name, folder))
+            removeFromOrder(folder, name)
+            saveSoon()
+            notify('Deleted "' .. name .. '"')
+            refreshScripts()
+        end)
+    end)
+end
+
+function refreshScripts()
+    for _, child in ipairs(scriptList:GetChildren()) do
+        if child:IsA("Frame") then child:Destroy() end
+    end
+    orders[scriptList] = 0
+
+    local folder = currentFolder
+    local rawQuery = trim(searchBox.Text)
+    local query = rawQuery:lower()
+    local searching = query ~= ""
+
+    pathLabel.Text = folderDisplay(folder)
+    pathLabel.Position = folder and UDim2.new(0, 72, 0, 0) or UDim2.new(0, 4, 0, 0)
+    backBtn.Visible = folder ~= nil
+    newFolderBtn.Visible = folder == nil
+
+    local function matches(name)
+        return name:lower():find(query, 1, true) ~= nil
+    end
+
+    local folderRows, scriptNames = {}, {}
+
+    if folder then
+        for _, name in ipairs(listScripts(folder)) do
+            if not searching or matches(name) then table.insert(scriptNames, name) end
+        end
+    elseif searching then
+        for _, folderName in ipairs(orderedFolders()) do
+            local hits = {}
+            for _, name in ipairs(listScripts(folderName)) do
+                if matches(name) then table.insert(hits, name) end
+            end
+            if matches(folderName) or #hits > 0 then
+                table.insert(folderRows, { name = folderName, hits = (#hits > 0) and hits or nil })
+            end
+        end
+        for _, name in ipairs(listScripts(nil)) do
+            if matches(name) then table.insert(scriptNames, name) end
+        end
+    else
+        for _, folderName in ipairs(orderedFolders()) do
+            table.insert(folderRows, { name = folderName })
+        end
+        scriptNames = listScripts(nil)
+    end
+
+    if searching then
+        emptyLabel.Text = 'No results for "' .. rawQuery .. '"'
+    elseif folder then
+        emptyLabel.Text = "This folder is empty."
+    else
+        emptyLabel.Text = 'No scripts yet. Go to "Add Script" to create one.'
+    end
+    emptyLabel.Visible = (#folderRows == 0 and #scriptNames == 0)
+
+    local reorderable = not searching
+
+    local folderEntries = {}
+    for _, info in ipairs(folderRows) do
+        buildFolderRow(info.name, folderEntries, 0, info.hits, reorderable)
+    end
+
+    local scriptEntries = {}
+    local scriptBase = orders[scriptList]
+    for _, name in ipairs(scriptNames) do
+        buildScriptRow(name, folder, scriptEntries, scriptBase, reorderable)
+    end
+end
+
+backBtn.MouseButton1Click:Connect(function()
+    currentFolder = nil
+    clearSearch()
+    refreshScripts()
+end)
+newFolderBtn.MouseButton1Click:Connect(promptFolderName)
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    refreshScripts()
+end)
+
+local function resolveImage(src, force)
+    src = trim(src)
+    if src == "" then return nil, "Enter an image source first" end
+    if src:match("^%d+$") then return "rbxassetid://" .. src end
+    if src:match("^rbx%a*://") then return src end
+
+    local getAsset = getcustomasset or getsynasset
+    if not getAsset then
+        return nil, "Your executor doesn't support custom images"
+    end
+
+    if src:match("^https?://") then
+        local cache = IMAGES_FOLDER .. "/background_cache.png"
+        if force or T.CachedURL ~= src or not isfile(cache) then
+            local ok, data = pcall(function() return game:HttpGet(src) end)
+            if not ok or type(data) ~= "string" or #data == 0 then
+                return nil, "Couldn't download that image"
+            end
+            if not pcall(writefile, cache, data) then
+                return nil, "Couldn't save the image"
+            end
+            T.CachedURL = src
+            saveSoon()
+        end
+        local ok, asset = pcall(getAsset, cache)
+        if ok and asset then return asset end
+        return nil, "Couldn't load the image"
+    end
+
+    local path = IMAGES_FOLDER .. "/" .. src
+    if isfile(path) then
+        local ok, asset = pcall(getAsset, path)
+        if ok and asset then return asset end
+        return nil, "Couldn't load the image"
+    end
+    return nil, "File not found in " .. IMAGES_FOLDER
+end
+
+local function loadImage(force)
+    local resolved, err = resolveImage(T.ImageSource, force)
+    if resolved then
+        bgImage.Image = resolved
+    else
+        bgImage.Image = ""
+        if err then notify(err, 4) end
+    end
+    applyBackdrop()
+    return resolved ~= nil
+end
+
+local themeScroll = makeScrollPage(themePage)
+
+header(themeScroll, "COLORS")
+local mainPicker = createColorPicker(themeScroll, "Main color (everything else follows)", T.Color, function(hex)
+    T.Color = hex
+    applyTheme()
+    saveSoon()
+end)
+
+local transSlider = createSliderRow(themeScroll, "GUI transparency (max 90%)", 0, 0.9, T.Transparency, pct, function(v)
+    T.Transparency = v
+    applyTheme()
+    saveSoon()
+end)
+
+header(themeScroll, "BACKGROUND GRADIENT")
+local gradToggle = createToggleRow(themeScroll, "Enable gradient", T.Gradient, function(v)
+    T.Gradient = v
+    applyBackdrop()
+    saveSoon()
+end)
+local grad1 = createColorPicker(themeScroll, "Gradient color 1", T.GradientColor1, function(hex)
+    T.GradientColor1 = hex
+    applyBackdrop()
+    saveSoon()
+end)
+local grad2 = createColorPicker(themeScroll, "Gradient color 2", T.GradientColor2, function(hex)
+    T.GradientColor2 = hex
+    applyBackdrop()
+    saveSoon()
+end)
+local gradRot = createSliderRow(themeScroll, "Gradient rotation", 0, 360, T.GradientRotation, deg, function(v)
+    T.GradientRotation = v
+    applyBackdrop()
+    saveSoon()
+end)
+
+header(themeScroll, "BACKGROUND IMAGE")
+local imgToggle = createToggleRow(themeScroll, "Enable background image", T.Image, function(v)
+    T.Image = v
+    if v and bgImage.Image == "" then
+        task.spawn(function() loadImage(false) end)
+    end
+    applyBackdrop()
+    saveSoon()
+end)
+
+local srcRow = newRow(themeScroll, 36)
+local srcBox = make("TextBox", {
+    Size = UDim2.new(1, -100, 0, 26),
+    Position = UDim2.new(0, 8, 0, 5),
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    Text = T.ImageSource,
+    PlaceholderText = "Image asset ID, URL, or file in Images folder",
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    BorderSizePixel = 0,
+}, srcRow)
+corner(srcBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, srcBox)
+themed(srcBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+
+local applyImgBtn = button("Apply", "Accent", srcRow, UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+applyImgBtn.MouseButton1Click:Connect(function()
+    T.ImageSource = trim(srcBox.Text)
+    saveSoon()
+    task.spawn(function()
+        if loadImage(true) then
+            notify("Background image applied")
+            if not T.Image then
+                T.Image = true
+                imgToggle.Set(true)
+                applyBackdrop()
+                saveSoon()
+            end
+        end
+    end)
+end)
+
+local imgTrans = createSliderRow(themeScroll, "Image transparency", 0, 1, T.ImageTransparency, pct, function(v)
+    T.ImageTransparency = v
+    applyBackdrop()
+    saveSoon()
+end)
+local imgColor = createColorPicker(themeScroll, "Image color (white = original)", T.ImageColor, function(hex)
+    T.ImageColor = hex
+    applyBackdrop()
+    saveSoon()
+end)
+local imgW = createSliderRow(themeScroll, "Image size X (width)", 0.1, 2, T.ImageSizeX, pct, function(v)
+    T.ImageSizeX = v
+    applyBackdrop()
+    saveSoon()
+end)
+local imgH = createSliderRow(themeScroll, "Image size Y (height)", 0.1, 2, T.ImageSizeY, pct, function(v)
+    T.ImageSizeY = v
+    applyBackdrop()
+    saveSoon()
+end)
+local imgPosX = createSliderRow(themeScroll, "Image position X", 0, 1, T.ImagePosX, pct, function(v)
+    T.ImagePosX = v
+    applyBackdrop()
+    saveSoon()
+end)
+local imgPosY = createSliderRow(themeScroll, "Image position Y", 0, 1, T.ImagePosY, pct, function(v)
+    T.ImagePosY = v
+    applyBackdrop()
+    saveSoon()
+end)
+
+header(themeScroll, "RESET")
+do
+    local row = newRow(themeScroll, 36)
+    label("Reset theme to default", row, UDim2.new(1, -120, 1, 0), UDim2.new(0, 10, 0, 0))
+    local resetBtn = button("Reset", "Red", row, UDim2.new(0, 90, 0, 26), UDim2.new(1, -100, 0, 5))
+    resetBtn.MouseButton1Click:Connect(function()
+        confirm("Reset all theme settings to default?", function()
+            for k, val in pairs(DEFAULT_SETTINGS.Theme) do T[k] = val end
+            bgImage.Image = ""
+            mainPicker.Set(T.Color)
+            transSlider.Set(T.Transparency)
+            gradToggle.Set(T.Gradient)
+            grad1.Set(T.GradientColor1)
+            grad2.Set(T.GradientColor2)
+            gradRot.Set(T.GradientRotation)
+            imgToggle.Set(T.Image)
+            srcBox.Text = T.ImageSource
+            imgTrans.Set(T.ImageTransparency)
+            imgColor.Set(T.ImageColor)
+            imgW.Set(T.ImageSizeX)
+            imgH.Set(T.ImageSizeY)
+            imgPosX.Set(T.ImagePosX)
+            imgPosY.Set(T.ImagePosY)
+            applyTheme()
+            saveSoon()
+            notify("Theme reset")
+        end)
+    end)
+end
+
+local settingsScroll = makeScrollPage(settingsPage)
+
+createToggleRow(settingsScroll, "Show GUI on start", settings.ShowOnStart, function(v)
+    settings.ShowOnStart = v
+    saveSettings()
+end)
+
+do
+    local row = newRow(settingsScroll, 36)
+    label("Hide / Show GUI keybind", row, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
+    local keyBtn = button(tostring(settings.Keybind), "Accent", row, UDim2.new(0, 110, 0, 26), UDim2.new(1, -120, 0, 5))
+    keyBtn.MouseButton1Click:Connect(function()
+        if binding then return end
+        binding = true
+        keyBtn.Text = "Press a key..."
+        local conn
+        conn = connect(UserInputService.InputBegan, function(input)
+            if input.UserInputType == Enum.UserInputType.Keyboard then
+                conn:Disconnect()
+                if input.KeyCode ~= Enum.KeyCode.Escape then
+                    settings.Keybind = input.KeyCode.Name
+                    saveSettings()
+                end
+                keyBtn.Text = tostring(settings.Keybind)
+                task.defer(function() binding = false end)
+                notify("Keybind: " .. tostring(settings.Keybind))
+            end
+        end)
+    end)
+end
+
+do
+    local row = newRow(settingsScroll, 36)
+    label("Reset GUI position", row, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
+    local resetPosBtn = button("Reset", "Accent", row, UDim2.new(0, 110, 0, 26), UDim2.new(1, -120, 0, 5))
+    resetPosBtn.MouseButton1Click:Connect(function()
+        TweenService:Create(main, TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.new(0.5, 0, 0.5, 0),
+        }):Play()
+        notify("GUI position reset")
+    end)
+end
+
+local function px(v)
+    return math.floor(v + 0.5) .. "px"
+end
+
+local function applyGuiSize()
+    main.Size = UDim2.new(0, settings.GuiWidth, 0, settings.GuiHeight)
+end
+
+local widthSlider = createSliderRow(settingsScroll, "GUI width (X)", 430, 900, settings.GuiWidth, px, function(v)
+    settings.GuiWidth = v
+    applyGuiSize()
+    saveSoon()
+end)
+
+local heightSlider = createSliderRow(settingsScroll, "GUI height (Y)", 280, 600, settings.GuiHeight, px, function(v)
+    settings.GuiHeight = v
+    applyGuiSize()
+    saveSoon()
+end)
+
+do
+    local row = newRow(settingsScroll, 36)
+    label("Reset GUI size", row, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
+    local resetSizeBtn = button("Reset", "Accent", row, UDim2.new(0, 110, 0, 26), UDim2.new(1, -120, 0, 5))
+    resetSizeBtn.MouseButton1Click:Connect(function()
+        settings.GuiWidth = DEFAULT_SETTINGS.GuiWidth
+        settings.GuiHeight = DEFAULT_SETTINGS.GuiHeight
+        widthSlider.Set(settings.GuiWidth)
+        heightSlider.Set(settings.GuiHeight)
+        TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(0, settings.GuiWidth, 0, settings.GuiHeight),
+        }):Play()
+        saveSoon()
+        notify("GUI size reset")
+    end)
+end
+
+local function unload(silent)
+    saveSettings()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(connections)
+    env.PainterHubCustom = nil
+
+    if silent == true then
+        screenGui:Destroy()
+        return
+    end
+
+    setOpen(false, true)
+    notify("Painter Hub has been unloaded", 1.8)
+    print("[PainterHub] Hub unloaded successfully. Version: " .. VERSION)
+    task.delay(2.3, function()
+        screenGui:Destroy()
+    end)
+end
+
+do
+    local row = newRow(settingsScroll, 36)
+    label("Unload Painter Hub", row, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
+    local unloadBtn = button("Unload", "Red", row, UDim2.new(0, 110, 0, 26), UDim2.new(1, -120, 0, 5))
+    unloadBtn.MouseButton1Click:Connect(function()
+        confirm("Unload Painter Hub completely? You'll need to re-execute it to bring it back.", unload)
+    end)
+end
+
+do
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 18),
+        BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(settingsScroll),
+    }, settingsScroll)
+    label("Scripts folder: " .. SCRIPTS_FOLDER, f, UDim2.new(1, 0, 1, 0), UDim2.new(0, 2, 0, 0), 12, "SubText")
+end
+
+env.PainterHubCustom = { Unload = unload }
+
+applyTheme()
+refreshScripts()
+updateSaveTarget()
+showPage("Scripts")
+
+if T.Image then
+    task.spawn(function() loadImage(false) end)
+end
+
+if settings.ShowOnStart then
+    task.delay(0.1, function() setOpen(true, true) end)
+else
+    task.delay(0.5, function() notify(menuHint(), 4) end)
+end
+
+print("[PainterHub] Hub loaded successfully. Version: " .. VERSION)
