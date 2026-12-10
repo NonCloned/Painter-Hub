@@ -5,7 +5,8 @@
     Made by: qqartix
 ]]
 
-local VERSION = "v1.0.0"
+local VERSION = "v1.0.5"
+local SESSION_START_TIME = os.clock()
 
 local env = (getgenv and getgenv()) or _G
 
@@ -19,11 +20,19 @@ local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
 local GuiService = game:GetService("GuiService")
 local TextService = game:GetService("TextService")
+local Players = game:GetService("Players")
+local MarketplaceService = game:GetService("MarketplaceService")
+local TeleportService = game:GetService("TeleportService")
+local VirtualUser = game:GetService("VirtualUser")
+local LocalPlayer = Players.LocalPlayer
+local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
 local ROOT_FOLDER = "PainterHubCustom"
 local SCRIPTS_FOLDER = ROOT_FOLDER .. "/Scripts"
 local IMAGES_FOLDER = ROOT_FOLDER .. "/Images"
 local SETTINGS_FILE = ROOT_FOLDER .. "/settings.json"
+
+local DISCORD_INVITE = "https://discord.gg/bhSx5vdhTx"
 
 local function ensureFolders()
     pcall(function()
@@ -74,11 +83,27 @@ end
 
 local DEFAULT_SETTINGS = {
     ShowOnStart = true,
+    StartupTab = "Scripts",
+    TotalExecutions = 0,
     Keybind = "RightShift",
     GuiWidth = 600,
     GuiHeight = 400,
     ScriptOrder = {},
     FolderColors = {},
+    Utilities = {
+        FPSUnlocker = false,
+        FPSOriginalCap = 0,
+        FPSUnlockTargetCap = 0,
+        AntiAFK = false,
+        HideUsername = false,
+    },
+    ThemePresets = {},
+    MobileButtonPosition = {
+        XScale = 0,
+        XOffset = 12,
+        YScale = 0.5,
+        YOffset = -23,
+    },
     Theme = {
         Color = "7A5AFF",
         Transparency = 0,
@@ -148,6 +173,30 @@ do
                 end
             end
         end
+
+        if type(data.Utilities) == "table" then
+            for name, value in pairs(data.Utilities) do
+                if type(name) == "string" and type(value) == type(settings.Utilities[name]) then
+                    settings.Utilities[name] = value
+                end
+            end
+        end
+
+        settings.ThemePresets = {}
+        if type(data.ThemePresets) == "table" then
+            for name, preset in pairs(data.ThemePresets) do
+                local cleanName = sanitizeName(name)
+                if cleanName ~= "" and type(preset) == "table" then
+                    local cleanPreset = deepCopy(DEFAULT_SETTINGS.Theme)
+                    mergeInto(cleanPreset, preset)
+                    settings.ThemePresets[cleanName] = cleanPreset
+                end
+            end
+        end
+
+        if type(data.MobileButtonPosition) == "table" then
+            mergeInto(settings.MobileButtonPosition, data.MobileButtonPosition)
+        end
     end
 end
 
@@ -160,12 +209,19 @@ T.ImagePosX = math.clamp(T.ImagePosX, 0, 1)
 T.ImagePosY = math.clamp(T.ImagePosY, 0, 1)
 settings.GuiWidth = math.clamp(settings.GuiWidth, 430, 900)
 settings.GuiHeight = math.clamp(settings.GuiHeight, 280, 600)
+settings.MobileButtonPosition.XScale = math.clamp(tonumber(settings.MobileButtonPosition.XScale) or 0, 0, 1)
+settings.MobileButtonPosition.XOffset = math.clamp(tonumber(settings.MobileButtonPosition.XOffset) or 12, -2000, 2000)
+settings.MobileButtonPosition.YScale = math.clamp(tonumber(settings.MobileButtonPosition.YScale) or 0.5, 0, 1)
+settings.MobileButtonPosition.YOffset = math.clamp(tonumber(settings.MobileButtonPosition.YOffset) or -23, -2000, 2000)
 
 local function saveSettings()
     pcall(function()
         writefile(SETTINGS_FILE, HttpService:JSONEncode(settings))
     end)
 end
+
+-- Count this launch once. The value is persisted in settings.json.
+settings.TotalExecutions = math.max(0, math.floor(tonumber(settings.TotalExecutions) or 0)) + 1
 
 local saveToken = 0
 local function saveSoon()
@@ -443,30 +499,38 @@ local function button(text, role, parent, size, pos)
 end
 
 local function makeDraggable(handle, target)
-    local dragging, dragStart, startPos
+    local activeInput, dragStart, startPos
+
     handle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
+            activeInput = input
             dragStart = input.Position
             startPos = target.Position
-            local c
-            c = input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                    c:Disconnect()
-                end
-            end)
         end
     end)
+
     connect(UserInputService.InputChanged, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
+        if not activeInput then return end
+        local isTouchMove = activeInput.UserInputType == Enum.UserInputType.Touch and input == activeInput
+        local isMouseMove = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if isTouchMove or isMouseMove then
             local delta = input.Position - dragStart
             target.Position = UDim2.new(
                 startPos.X.Scale, startPos.X.Offset + delta.X,
                 startPos.Y.Scale, startPos.Y.Offset + delta.Y
             )
+        end
+    end)
+
+    connect(UserInputService.InputEnded, function(input)
+        if not activeInput then return end
+        local endedTouch = activeInput.UserInputType == Enum.UserInputType.Touch and input == activeInput
+        local endedMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1
+        if endedTouch or endedMouse then
+            activeInput = nil
         end
     end)
 end
@@ -476,14 +540,14 @@ local OFFSCREEN = UDim2.new(0, 340, 0, 0)
 
 local notifHolder = make("Frame", {
     Name = "Notifications",
-    AnchorPoint = Vector2.new(1, 1),
-    Position = UDim2.new(1, -14, 1, -14),
+    AnchorPoint = Vector2.new(1, isMobile and 0 or 1),
+    Position = isMobile and UDim2.new(1, -14, 0, 14) or UDim2.new(1, -14, 1, -14),
     Size = UDim2.new(0, 300, 0, 420),
     BackgroundTransparency = 1,
 }, screenGui)
 make("UIListLayout", {
     Padding = UDim.new(0, 0),
-    VerticalAlignment = Enum.VerticalAlignment.Bottom,
+    VerticalAlignment = isMobile and Enum.VerticalAlignment.Top or Enum.VerticalAlignment.Bottom,
     SortOrder = Enum.SortOrder.LayoutOrder,
 }, notifHolder)
 
@@ -753,6 +817,8 @@ local function header(scroll, text)
     l.Font = Enum.Font.GothamBold
 end
 
+local homePage = addTab("Home & Utilities")
+
 local scriptsPage = addTab("Scripts", function() refreshScripts() end)
 local editorPage = addTab("Add Script", function()
     if editingName then resetEditor() end
@@ -760,8 +826,15 @@ local editorPage = addTab("Add Script", function()
 end)
 local themePage = addTab("Theme")
 local settingsPage = addTab("Settings")
-
-local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local orderedTabs = { "Home & Utilities", "Scripts", "Add Script", "Theme", "Settings" }
+for index, name in ipairs(orderedTabs) do
+    local tabButton = tabButtons[name]
+    if tabButton then
+        tabButton.LayoutOrder = index
+        tabButton.TextSize = 12
+        tabButton.Size = UDim2.new(0, name == "Home & Utilities" and 116 or 68, 1, 0)
+    end
+end
 
 local function menuHint()
     if isMobile then
@@ -814,11 +887,74 @@ connect(UserInputService.InputBegan, function(input, processed)
 end)
 
 if isMobile then
-    local mobileBtn = button("PH", "Accent", screenGui, UDim2.new(0, 46, 0, 46), UDim2.new(0, 12, 0.5, -23))
-    mobileBtn.TextSize = 16
-    mobileBtn.Font = Enum.Font.GothamBold
-    mobileBtn:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 23)
-    mobileBtn.MouseButton1Click:Connect(toggleOpen)
+    local mobilePosition = settings.MobileButtonPosition
+    local mobileBtn = button("", "Background", screenGui,
+        UDim2.new(0, 48, 0, 48),
+        UDim2.new(mobilePosition.XScale, mobilePosition.XOffset, mobilePosition.YScale, mobilePosition.YOffset))
+    mobileBtn.Name = "PainterHubMobileButton"
+    mobileBtn.Active = true
+    mobileBtn.Text = ""
+    mobileBtn:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 24)
+    local mobileStroke = make("UIStroke", { Color = theme.Accent, Thickness = 1.6, Transparency = 0.05 }, mobileBtn)
+    themed(mobileStroke, { stroke = "Accent" })
+    make("ImageLabel", {
+        Name = "HubIcon",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.new(0, 29, 0, 29),
+        BackgroundTransparency = 1,
+        ScaleType = Enum.ScaleType.Fit,
+        Image = titleIcon.Image,
+    }, mobileBtn)
+
+    local activePointer, pointerStart, buttonStart, dragged = nil, nil, nil, false
+    mobileBtn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            activePointer = input
+            pointerStart = input.Position
+            buttonStart = mobileBtn.Position
+            dragged = false
+        end
+    end)
+
+    connect(UserInputService.InputChanged, function(input)
+        if not activePointer then return end
+        local isTouchMove = activePointer.UserInputType == Enum.UserInputType.Touch and input == activePointer
+        local isMouseMove = activePointer.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if not (isTouchMove or isMouseMove) then return end
+
+        local delta = input.Position - pointerStart
+        if delta.Magnitude > 7 then dragged = true end
+        if dragged then
+            mobileBtn.Position = UDim2.new(
+                buttonStart.X.Scale, buttonStart.X.Offset + delta.X,
+                buttonStart.Y.Scale, buttonStart.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    connect(UserInputService.InputEnded, function(input)
+        if not activePointer then return end
+        local endedTouch = activePointer.UserInputType == Enum.UserInputType.Touch and input == activePointer
+        local endedMouse = activePointer.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1
+        if not (endedTouch or endedMouse) then return end
+
+        if dragged then
+            settings.MobileButtonPosition = {
+                XScale = mobileBtn.Position.X.Scale,
+                XOffset = mobileBtn.Position.X.Offset,
+                YScale = mobileBtn.Position.Y.Scale,
+                YOffset = mobileBtn.Position.Y.Offset,
+            }
+            saveSoon()
+        else
+            toggleOpen()
+        end
+        activePointer, pointerStart, buttonStart = nil, nil, nil
+    end)
 end
 
 local function openDialog(width, height)
@@ -1110,6 +1246,8 @@ local RAINBOW = ColorSequence.new({
     ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 0, 0)),
 })
 
+local activeSliderTrack = nil
+
 local function createSlider(parent, pos, size, min, max, initial, onChange, rainbow)
     local track = make("Frame", {
         Position = pos,
@@ -1154,7 +1292,7 @@ local function createSlider(parent, pos, size, min, max, initial, onChange, rain
         render()
     end
 
-    local dragging, scrollParent = false, nil
+    local activePointer, scrollParent, pointerStateConnection = nil, nil, nil
     local function update(x)
         local w = track.AbsoluteSize.X
         if w <= 0 then return end
@@ -1164,29 +1302,63 @@ local function createSlider(parent, pos, size, min, max, initial, onChange, rain
         onChange(value)
     end
 
+    local function releasePointer(input)
+        if not activePointer then return end
+        local endedTouch = activePointer.UserInputType == Enum.UserInputType.Touch and input == activePointer
+        local endedMouse = activePointer.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1
+        if endedTouch or endedMouse then
+            activePointer = nil
+            if pointerStateConnection then
+                pointerStateConnection:Disconnect()
+                pointerStateConnection = nil
+            end
+            if activeSliderTrack == track then activeSliderTrack = nil end
+            if scrollParent then
+                scrollParent.ScrollingEnabled = true
+                scrollParent = nil
+            end
+        end
+    end
+
     track.InputBegan:Connect(function(input)
+        if activePointer or activeSliderTrack then return end
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
+            activePointer = input
+            activeSliderTrack = track
+            pointerStateConnection = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    releasePointer(input)
+                end
+            end)
             scrollParent = track:FindFirstAncestorOfClass("ScrollingFrame")
             if scrollParent then scrollParent.ScrollingEnabled = false end
             update(input.Position.X)
         end
     end)
+
     local moveConn = connect(UserInputService.InputChanged, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
+        if not activePointer then return end
+        local isTouchMove = activePointer.UserInputType == Enum.UserInputType.Touch and input == activePointer
+        local isMouseMove = activePointer.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if isTouchMove or isMouseMove then
             update(input.Position.X)
         end
     end)
-    local endConn = connect(UserInputService.InputEnded, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            dragging = false
-            if scrollParent then scrollParent.ScrollingEnabled = true end
-        end
-    end)
+    local endConn = connect(UserInputService.InputEnded, releasePointer)
+
     track.Destroying:Connect(function()
+        if activePointer then
+            if scrollParent then scrollParent.ScrollingEnabled = true end
+            activePointer, scrollParent = nil, nil
+            if pointerStateConnection then
+                pointerStateConnection:Disconnect()
+                pointerStateConnection = nil
+            end
+            if activeSliderTrack == track then activeSliderTrack = nil end
+        end
         moveConn:Disconnect()
         endConn:Disconnect()
     end)
@@ -1302,6 +1474,675 @@ local function createColorPicker(scroll, titleText, initialHex, onChange)
     end
     return api
 end
+
+local function copyToClipboard(value)
+    local fn = setclipboard or toclipboard or env.setclipboard or env.toclipboard
+    if type(fn) ~= "function" then
+        notify("Clipboard access is not available in this executor.", 4)
+        return false
+    end
+    local ok, err = pcall(fn, tostring(value))
+    if not ok then
+        notify("Couldn't copy: " .. tostring(err), 4)
+        return false
+    end
+    notify("Copied to clipboard")
+    return true
+end
+
+local hideUsernameEnabled = false
+local hideUsernameRecords = setmetatable({}, { __mode = "k" })
+local hideUsernameConnections = {}
+
+local function maskUsernameText(source)
+    if type(source) ~= "string" then return source end
+    local names = { LocalPlayer.Name, LocalPlayer.DisplayName }
+    local output, cursor = {}, 1
+    local loweredSource = source:lower()
+
+    while cursor <= #source do
+        local bestStart, bestEnd
+        for _, name in ipairs(names) do
+            if type(name) == "string" and name ~= "" then
+                local first, last = loweredSource:find(name:lower(), cursor, true)
+                if first and (not bestStart or first < bestStart or (first == bestStart and last > bestEnd)) then
+                    bestStart, bestEnd = first, last
+                end
+            end
+        end
+
+        if not bestStart then
+            table.insert(output, source:sub(cursor))
+            break
+        end
+
+        table.insert(output, source:sub(cursor, bestStart - 1))
+        table.insert(output, "Player")
+        cursor = bestEnd + 1
+    end
+
+    return table.concat(output)
+end
+
+local function stopHideUsernameRuntime()
+    hideUsernameEnabled = false
+    for _, connection in ipairs(hideUsernameConnections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(hideUsernameConnections)
+
+    for object, record in pairs(hideUsernameRecords) do
+        for _, connection in ipairs(record.Connections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        if object and object.Parent then
+            for property, original in pairs(record.Original) do
+                local applied = record.Applied[property]
+                local ok, current = pcall(function() return object[property] end)
+                if ok and current == applied then
+                    record.Updating = true
+                    pcall(function() object[property] = original end)
+                    record.Updating = false
+                end
+            end
+        end
+        hideUsernameRecords[object] = nil
+    end
+end
+
+local function watchUsernameGuiObject(object)
+    if not hideUsernameEnabled or hideUsernameRecords[object] then return end
+
+    -- Standard GUI text is handled along with prompt labels and Humanoid nameplates.
+    -- Property access is guarded because executor/game versions expose different classes.
+    local properties = {}
+    if object:IsA("TextLabel") or object:IsA("TextButton") then
+        properties = { "Text" }
+    elseif object:IsA("TextBox") then
+        properties = { "Text", "PlaceholderText" }
+    elseif object:IsA("ProximityPrompt") then
+        properties = { "ActionText", "ObjectText" }
+    elseif object:IsA("Humanoid") then
+        properties = { "DisplayName" }
+    elseif object:IsA("Message") or object:IsA("Hint") then
+        properties = { "Text" }
+    else
+        return
+    end
+
+    local record = { Original = {}, Applied = {}, Connections = {}, Updating = false }
+    hideUsernameRecords[object] = record
+
+    local function watchProperty(property)
+        local ok = pcall(function() return object[property] end)
+        if not ok then return end
+
+        local function applyMask()
+            if record.Updating or not hideUsernameEnabled or not object.Parent then return end
+            local success, raw = pcall(function() return object[property] end)
+            if not success then return end
+
+            -- Ignore the change event caused by our own previous mask write.
+            -- Otherwise the masked value could overwrite the saved original text.
+            if record.Applied[property] ~= nil and raw == record.Applied[property] then
+                return
+            end
+
+            local masked = maskUsernameText(raw)
+            record.Original[property] = raw
+            record.Applied[property] = masked
+            if masked ~= raw then
+                record.Updating = true
+                pcall(function() object[property] = masked end)
+                record.Updating = false
+            end
+        end
+
+        applyMask()
+        local connected, connection = pcall(function()
+            return object:GetPropertyChangedSignal(property):Connect(applyMask)
+        end)
+        if connected and connection then
+            table.insert(record.Connections, connection)
+        end
+    end
+
+    for _, property in ipairs(properties) do
+        watchProperty(property)
+    end
+end
+
+local function setHideUsername(enabled, silent)
+    if enabled == hideUsernameEnabled then
+        settings.Utilities.HideUsername = enabled
+        saveSoon()
+        return true
+    end
+
+    if enabled then
+        hideUsernameEnabled = true
+        local roots, seen = {}, {}
+        local function addRoot(root)
+            if root and not seen[root] then
+                seen[root] = true
+                table.insert(roots, root)
+            end
+        end
+
+        addRoot(game)
+        addRoot(CoreGui)
+        local ok, playerGui = pcall(function()
+            return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+        end)
+        if ok then addRoot(playerGui) end
+        local okGui, customGuiParent = pcall(getGuiParent)
+        if okGui then addRoot(customGuiParent) end
+
+        for _, root in ipairs(roots) do
+            local descendantsOk, descendants = pcall(function()
+                return root:GetDescendants()
+            end)
+            if descendantsOk and type(descendants) == "table" then
+                for _, descendant in ipairs(descendants) do
+                    watchUsernameGuiObject(descendant)
+                end
+            end
+            local connected, connection = pcall(function()
+                return root.DescendantAdded:Connect(watchUsernameGuiObject)
+            end)
+            if connected and connection then
+                table.insert(hideUsernameConnections, connection)
+            end
+        end
+    else
+        stopHideUsernameRuntime()
+    end
+
+    settings.Utilities.HideUsername = enabled
+    saveSoon()
+    if not silent then
+        notify(enabled and "Username hiding enabled (local GUI text only)" or "Username hiding disabled")
+    end
+    return true
+end
+
+local antiAFKConnection
+local function setAntiAFK(enabled, silent)
+    if antiAFKConnection then
+        pcall(function() antiAFKConnection:Disconnect() end)
+        antiAFKConnection = nil
+    end
+
+    if enabled then
+        local ok, connection = pcall(function()
+            return LocalPlayer.Idled:Connect(function()
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    VirtualUser:ClickButton2(Vector2.new(0, 0))
+                end)
+            end)
+        end)
+        if not ok or not connection then
+            settings.Utilities.AntiAFK = false
+            saveSoon()
+            if not silent then notify("Anti AFK isn't available in this client.", 4) end
+            return false
+        end
+        antiAFKConnection = connection
+    end
+
+    settings.Utilities.AntiAFK = enabled
+    saveSoon()
+    if not silent then notify(enabled and "Anti AFK enabled" or "Anti AFK disabled") end
+    return true
+end
+
+local fpsToggle, antiAFKToggle, hideUsernameToggle -- shared UI references for utility callbacks.
+local fpsRuntime = {
+    Active = false,
+    OriginalCap = nil,
+    ExpectedCap = nil,
+    Token = 0,
+}
+local FPS_UNLOCK_CAP = 9999
+
+local function getFPSCapFunction()
+    return getfpscap or env.getfpscap
+end
+
+local function getFPSCap(getter)
+    if type(getter) ~= "function" then return nil end
+    local ok, value = pcall(getter)
+    if not ok then return nil end
+    value = tonumber(value)
+    if not value or value <= 0 then return nil end
+    return value
+end
+
+local function stopFPSUnlockerBecauseCapChanged(token)
+    if token ~= fpsRuntime.Token or not fpsRuntime.Active then return end
+
+    -- Roblox/executor settings changed the cap externally. Do not write another cap
+    -- here: leave the user's newly selected value alone and only turn off our toggle.
+    fpsRuntime.Active = false
+    fpsRuntime.OriginalCap = nil
+    fpsRuntime.ExpectedCap = nil
+    settings.Utilities.FPSUnlocker = false
+    settings.Utilities.FPSOriginalCap = 0
+    settings.Utilities.FPSUnlockTargetCap = 0
+    saveSoon()
+    if fpsToggle then fpsToggle.Set(false) end
+    notify("FPS Unlocker turned off because the FPS cap changed in settings.", 5)
+end
+
+local function setFPSUnlocker(enabled, silent)
+    local setter = setfpscap or env.setfpscap
+    local getter = getFPSCapFunction()
+
+    if enabled then
+        if fpsRuntime.Active then
+            settings.Utilities.FPSUnlocker = true
+            return true
+        end
+        if type(setter) ~= "function" or type(getter) ~= "function" then
+            settings.Utilities.FPSUnlocker = false
+            saveSoon()
+            if not silent then
+                notify("FPS Unlocker requires both getfpscap and setfpscap in this executor.", 5)
+            end
+            return false
+        end
+
+        local originalCap = getFPSCap(getter)
+        if not originalCap then
+            settings.Utilities.FPSUnlocker = false
+            saveSoon()
+            if not silent then notify("Couldn't read your current FPS cap, so it wasn't changed.", 5) end
+            return false
+        end
+
+        -- Persist the original value before changing the cap. This also lets a later
+        -- execution recover cleanly if the executor stopped without calling Unload.
+        settings.Utilities.FPSUnlocker = true
+        settings.Utilities.FPSOriginalCap = originalCap
+        settings.Utilities.FPSUnlockTargetCap = 0
+        saveSettings()
+
+        local ok, err = pcall(setter, FPS_UNLOCK_CAP)
+        if not ok then
+            -- Best effort rollback if the executor rejects the unlock value.
+            pcall(setter, originalCap)
+            settings.Utilities.FPSUnlocker = false
+            settings.Utilities.FPSOriginalCap = 0
+            settings.Utilities.FPSUnlockTargetCap = 0
+            saveSoon()
+            if not silent then notify("Couldn't unlock FPS: " .. tostring(err), 4) end
+            return false
+        end
+
+        fpsRuntime.Token += 1
+        local token = fpsRuntime.Token
+        fpsRuntime.Active = true
+        fpsRuntime.OriginalCap = originalCap
+        fpsRuntime.ExpectedCap = nil
+        settings.Utilities.FPSUnlocker = true
+        saveSoon()
+
+        -- Give the executor time to apply setfpscap before recording the expected value.
+        task.spawn(function()
+            task.wait(0.25)
+            if token ~= fpsRuntime.Token or not fpsRuntime.Active then return end
+
+            local expected = getFPSCap(getter)
+            fpsRuntime.ExpectedCap = expected or FPS_UNLOCK_CAP
+            if expected then
+                settings.Utilities.FPSUnlockTargetCap = expected
+                saveSoon()
+            end
+
+            while token == fpsRuntime.Token and fpsRuntime.Active do
+                task.wait(0.5)
+                if token ~= fpsRuntime.Token or not fpsRuntime.Active then break end
+
+                local current = getFPSCap(getter)
+                local target = fpsRuntime.ExpectedCap
+                if current and target and math.abs(current - target) > 0.5 then
+                    stopFPSUnlockerBecauseCapChanged(token)
+                    break
+                end
+            end
+        end)
+    else
+        fpsRuntime.Token += 1 -- invalidates any running monitor loop
+        local originalCap = fpsRuntime.OriginalCap
+        fpsRuntime.Active = false
+        fpsRuntime.ExpectedCap = nil
+        fpsRuntime.OriginalCap = nil
+
+        if originalCap and type(setter) == "function" then
+            local ok, err = pcall(setter, originalCap)
+            if not ok and not silent then
+                notify("Couldn't restore your previous FPS cap: " .. tostring(err), 5)
+            end
+        end
+        settings.Utilities.FPSUnlocker = false
+        settings.Utilities.FPSOriginalCap = 0
+        settings.Utilities.FPSUnlockTargetCap = 0
+        saveSoon()
+    end
+
+    if not silent then
+        notify(enabled and "FPS Unlocker enabled" or "Previous FPS cap restored")
+    end
+    return true
+end
+
+local function recoverPersistedFPSCap()
+    if settings.Utilities.FPSUnlocker ~= true then return end
+
+    local setter = setfpscap or env.setfpscap
+    local getter = getFPSCapFunction()
+    local savedOriginal = tonumber(settings.Utilities.FPSOriginalCap) or 0
+    local savedTarget = tonumber(settings.Utilities.FPSUnlockTargetCap) or 0
+    if savedOriginal <= 0 or savedTarget <= 0 then return end
+
+    local current = getFPSCap(getter)
+    if current and math.abs(current - savedTarget) <= 0.5 and type(setter) == "function" then
+        -- The previous run left the unlock cap active. Restore the saved pre-unlock
+        -- cap before enabling again so we do not mistake the unlocked cap for the old one.
+        pcall(setter, savedOriginal)
+    end
+end
+
+local function requestJson(url)
+    local requestFunction = request or http_request or env.request or env.http_request
+    if type(syn) == "table" and type(syn.request) == "function" then
+        requestFunction = requestFunction or syn.request
+    end
+    if type(http) == "table" and type(http.request) == "function" then
+        requestFunction = requestFunction or http.request
+    end
+
+    local body
+    if type(requestFunction) == "function" then
+        local ok, response = pcall(requestFunction, {
+            Url = url,
+            Method = "GET",
+            Headers = { ["Accept"] = "application/json" },
+        })
+        if ok and type(response) == "table" then
+            local status = tonumber(response.StatusCode or response.Status or response.status_code)
+            if status and status >= 400 then
+                return nil, "Roblox server API returned HTTP " .. tostring(status)
+            end
+            body = response.Body or response.body
+        end
+    end
+
+    if type(body) ~= "string" or body == "" then
+        local ok, result = pcall(function() return game:HttpGet(url) end)
+        if ok then body = result end
+    end
+
+    if type(body) ~= "string" or body == "" then
+        return nil, "No supported HTTP request method was found"
+    end
+
+    local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+    if not ok or type(data) ~= "table" then
+        return nil, "Couldn't parse the Roblox server list"
+    end
+    return data
+end
+
+local serverHopBusy = false
+local function serverHop(mode)
+    if serverHopBusy then
+        notify("A server hop is already in progress.")
+        return
+    end
+    serverHopBusy = true
+    notify("Searching for a " .. tostring(mode) .. " server...", 3)
+
+    task.spawn(function()
+        local servers, cursor = {}, nil
+        local fetchError
+        -- Smallest-server search inspects more pages to improve the odds of finding
+        -- a nearly empty instance; other server filters keep the shorter search.
+        local maxPages = (mode == "smallest") and 10 or 3
+        for page = 1, maxPages do
+            local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
+                .. "/servers/Public?sortOrder=Asc&limit=100"
+            if cursor then
+                url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
+            end
+
+            local data, err = requestJson(url)
+            if not data then
+                fetchError = err
+                break
+            end
+            if type(data.data) == "table" then
+                for _, server in ipairs(data.data) do
+                    table.insert(servers, server)
+                end
+            end
+            cursor = data.nextPageCursor
+            if type(cursor) ~= "string" or cursor == "" then break end
+        end
+
+        if fetchError then
+            serverHopBusy = false
+            notify("Server search failed: " .. tostring(fetchError), 5)
+            return
+        end
+
+        local candidates = {}
+        for _, server in ipairs(servers) do
+            local id = server.id
+            local playing = tonumber(server.playing) or 0
+            local maximum = tonumber(server.maxPlayers) or 0
+            if type(id) == "string" and id ~= "" and id ~= game.JobId and maximum > 0 and playing < maximum then
+                local ratio = playing / maximum
+                local matches = false
+                if mode == "small" then
+                    matches = ratio <= 0.25
+                elseif mode == "normal" then
+                    matches = ratio > 0.25 and ratio < 0.75
+                elseif mode == "full" then
+                    -- Full means nearly full but still has a free slot to join.
+                    matches = ratio >= 0.75
+                elseif mode == "lowping" then
+                    local ping = tonumber(server.ping)
+                    if ping then
+                        server._numericPing = ping
+                        matches = true
+                    end
+                elseif mode == "smallest" then
+                    server._numericPlayers = playing
+                    matches = true
+                end
+                if matches then table.insert(candidates, server) end
+            end
+        end
+
+        if #candidates == 0 then
+            serverHopBusy = false
+            if mode == "lowping" then
+                notify("No ping values were supplied by the server list, so low-ping filtering isn't available.", 5)
+            elseif mode == "smallest" then
+                notify("No joinable servers were found in the pages searched.", 4)
+            else
+                notify("No joinable " .. tostring(mode) .. " servers were found in the results.", 4)
+            end
+            return
+        end
+
+        local target
+        if mode == "lowping" then
+            table.sort(candidates, function(a, b)
+                return a._numericPing < b._numericPing
+            end)
+            target = candidates[1]
+        elseif mode == "smallest" then
+            local lowestCount = math.huge
+            for _, server in ipairs(candidates) do
+                lowestCount = math.min(lowestCount, server._numericPlayers or math.huge)
+            end
+            local smallestCandidates = {}
+            for _, server in ipairs(candidates) do
+                if server._numericPlayers == lowestCount then
+                    table.insert(smallestCandidates, server)
+                end
+            end
+            target = smallestCandidates[math.random(1, #smallestCandidates)]
+        else
+            target = candidates[math.random(1, #candidates)]
+        end
+
+        local ok, err = pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, target.id, LocalPlayer)
+        end)
+        if not ok then
+            serverHopBusy = false
+            notify("Teleport failed: " .. tostring(err), 5)
+            return
+        end
+
+        notify("Teleport request sent")
+        task.delay(15, function() serverHopBusy = false end)
+    end)
+end
+
+local function getCurrentGameName()
+    local ok, info = pcall(function()
+        return MarketplaceService:GetProductInfo(game.PlaceId)
+    end)
+    if ok and type(info) == "table" and type(info.Name) == "string" then
+        return info.Name
+    end
+    return game.Name or "Unknown place"
+end
+
+local homeScroll = makeScrollPage(homePage)
+header(homeScroll, "HOME")
+
+local gameNameRow = newRow(homeScroll, 36)
+local gameNameLabel = label("Game name: Loading...", gameNameRow,
+    UDim2.new(1, -100, 1, 0), UDim2.new(0, 10, 0, 0))
+local copyGameNameButton = button("Copy", "Accent", gameNameRow,
+    UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+local currentGameName = "Loading..."
+copyGameNameButton.MouseButton1Click:Connect(function() copyToClipboard(currentGameName) end)
+task.spawn(function()
+    currentGameName = getCurrentGameName()
+    if gameNameLabel.Parent then gameNameLabel.Text = "Game name: " .. currentGameName end
+end)
+
+local placeIdRow = newRow(homeScroll, 36)
+label("Place ID: " .. tostring(game.PlaceId), placeIdRow,
+    UDim2.new(1, -100, 1, 0), UDim2.new(0, 10, 0, 0))
+local copyPlaceIdButton = button("Copy", "Accent", placeIdRow,
+    UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+copyPlaceIdButton.MouseButton1Click:Connect(function() copyToClipboard(game.PlaceId) end)
+
+local discordRow = newRow(homeScroll, 36)
+label("Discord community", discordRow, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
+local discordButton = button("Join Discord", "Blue", discordRow,
+    UDim2.new(0, 112, 0, 26), UDim2.new(1, -122, 0, 5))
+discordButton.MouseButton1Click:Connect(function()
+    local opened = false
+    local openFunction = openurl or env.openurl
+    if type(openFunction) == "function" then
+        opened = pcall(openFunction, DISCORD_INVITE)
+    end
+    if not opened then
+        opened = pcall(function() GuiService:OpenBrowserWindow(DISCORD_INVITE) end)
+    end
+
+    if not opened then
+        copyToClipboard(DISCORD_INVITE)
+    else
+        notify("Opening Discord invite...")
+    end
+end)
+
+local creditsRow = newRow(homeScroll, 28)
+local creditsLabel = label("Made by qqartix", creditsRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0), 12, "SubText")
+creditsLabel.Font = Enum.Font.GothamMedium
+
+header(homeScroll, "STATISTICS")
+local runtimeRow = newRow(homeScroll, 30)
+local runtimeLabel = label("Run time: 0s", runtimeRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
+local executionsRow = newRow(homeScroll, 30)
+label("Total Executions: " .. tostring(settings.TotalExecutions), executionsRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
+local function formatRuntime(totalSeconds)
+    totalSeconds = math.max(0, math.floor(totalSeconds))
+    local days = math.floor(totalSeconds / 86400)
+    local hours = math.floor((totalSeconds % 86400) / 3600)
+    local minutes = math.floor((totalSeconds % 3600) / 60)
+    local seconds = totalSeconds % 60
+
+    if days > 0 then
+        return string.format("%dd, %dh, %dm, %ds", days, hours, minutes, seconds)
+    elseif hours > 0 then
+        return string.format("%dh, %dm, %ds", hours, minutes, seconds)
+    elseif minutes > 0 then
+        return string.format("%dm, %ds", minutes, seconds)
+    end
+    return string.format("%ds", seconds)
+end
+
+local function updateRuntimeLabel()
+    local elapsed = os.clock() - SESSION_START_TIME
+    runtimeLabel.Text = "Run time: " .. formatRuntime(elapsed)
+end
+
+updateRuntimeLabel()
+task.spawn(function()
+    while screenGui.Parent and runtimeLabel.Parent do
+        task.wait(1)
+        if not (screenGui.Parent and runtimeLabel.Parent) then break end
+        updateRuntimeLabel()
+    end
+end)
+
+header(homeScroll, "UTILITIES")
+fpsToggle = createToggleRow(homeScroll, "FPS Unlocker", settings.Utilities.FPSUnlocker, function(enabled)
+    if not setFPSUnlocker(enabled) then fpsToggle.Set(false) end
+end)
+antiAFKToggle = createToggleRow(homeScroll, "Anti AFK", settings.Utilities.AntiAFK, function(enabled)
+    if not setAntiAFK(enabled) then antiAFKToggle.Set(false) end
+end)
+hideUsernameToggle = createToggleRow(homeScroll, "Hide Username (local GUI text only)",
+    settings.Utilities.HideUsername, function(enabled)
+        if not setHideUsername(enabled) then hideUsernameToggle.Set(false) end
+    end)
+
+header(homeScroll, "SERVER HOP")
+local serverHopRow = newRow(homeScroll, 42)
+local serverHopButtons = {
+    { "Smallest", "smallest", 80, 4 },
+    { "Small", "small", 68, 88 },
+    { "Normal", "normal", 68, 160 },
+    { "Full", "full", 68, 232 },
+    { "Low Ping", "lowping", 72, 304 },
+}
+for _, info in ipairs(serverHopButtons) do
+    local actionButton = button(info[1], "Element", serverHopRow,
+        UDim2.new(0, info[3], 0, 28), UDim2.new(0, info[4], 0, 7))
+    actionButton.TextSize = 11
+    actionButton.MouseButton1Click:Connect(function() serverHop(info[2]) end)
+end
+local serverHopHint = newRow(homeScroll, 28)
+local serverHopHintLabel = label("Smallest searches up to 10 pages and picks the fewest players. Full = 75%+ occupied. Low Ping needs ping data.", serverHopHint,
+    UDim2.new(1, -16, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
+serverHopHintLabel.TextWrapped = true
 
 local function thumb(id)
     return "rbxthumb://type=Asset&id=" .. id .. "&w=150&h=150"
@@ -1910,12 +2751,179 @@ do
     end)
 end
 
+header(themeScroll, "SAVED THEMES")
+local presetNameRow = newRow(themeScroll, 36)
+local presetNameBox = make("TextBox", {
+    Size = UDim2.new(1, -96, 0, 26),
+    Position = UDim2.new(0, 8, 0, 5),
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    Text = "",
+    PlaceholderText = "Theme name",
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BorderSizePixel = 0,
+}, presetNameRow)
+corner(presetNameBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, presetNameBox)
+themed(presetNameBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+local savePresetButton = button("Save", "Green", presetNameRow,
+    UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+
+local presetHolder = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    LayoutOrder = nextOrder(themeScroll),
+}, themeScroll)
+make("UIListLayout", {
+    Padding = UDim.new(0, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, presetHolder)
+
+local function applyThemeValues(source)
+    for key, defaultValue in pairs(DEFAULT_SETTINGS.Theme) do
+        if type(source[key]) == type(defaultValue) then
+            T[key] = source[key]
+        else
+            T[key] = defaultValue
+        end
+    end
+
+    T.Transparency = math.clamp(T.Transparency, 0, 0.9)
+    T.ImageTransparency = math.clamp(T.ImageTransparency, 0, 1)
+    T.ImageSizeX = math.clamp(T.ImageSizeX, 0.1, 2)
+    T.ImageSizeY = math.clamp(T.ImageSizeY, 0.1, 2)
+    T.ImagePosX = math.clamp(T.ImagePosX, 0, 1)
+    T.ImagePosY = math.clamp(T.ImagePosY, 0, 1)
+
+    mainPicker.Set(T.Color)
+    transSlider.Set(T.Transparency)
+    gradToggle.Set(T.Gradient)
+    grad1.Set(T.GradientColor1)
+    grad2.Set(T.GradientColor2)
+    gradRot.Set(T.GradientRotation)
+    imgToggle.Set(T.Image)
+    srcBox.Text = T.ImageSource
+    imgTrans.Set(T.ImageTransparency)
+    imgColor.Set(T.ImageColor)
+    imgW.Set(T.ImageSizeX)
+    imgH.Set(T.ImageSizeY)
+    imgPosX.Set(T.ImagePosX)
+    imgPosY.Set(T.ImagePosY)
+
+    if T.Image then
+        loadImage(false)
+    else
+        bgImage.Image = ""
+    end
+    applyTheme()
+    saveSoon()
+end
+
+local refreshThemePresets
+refreshThemePresets = function()
+    for _, child in ipairs(presetHolder:GetChildren()) do
+        if child:IsA("Frame") then child:Destroy() end
+    end
+
+    local names = {}
+    for name in pairs(settings.ThemePresets) do table.insert(names, name) end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+
+    if #names == 0 then
+        local empty = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 26),
+            BackgroundTransparency = 1,
+            LayoutOrder = 1,
+        }, presetHolder)
+        label("No saved themes yet.", empty, UDim2.new(1, 0, 1, 0), UDim2.new(0, 2, 0, 0), 12, "SubText")
+        return
+    end
+
+    for index, name in ipairs(names) do
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 36),
+            BackgroundTransparency = 0,
+            BorderSizePixel = 0,
+            LayoutOrder = index,
+        }, presetHolder)
+        corner(row, 6)
+        themed(row, { bg = "Element" })
+        local nameLabel = label(name, row, UDim2.new(1, -150, 1, 0), UDim2.new(0, 10, 0, 0), 12)
+        nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+        local loadButton = button("Load", "Accent", row,
+            UDim2.new(0, 58, 0, 26), UDim2.new(1, -124, 0, 5))
+        local deleteButton = button("Delete", "Red", row,
+            UDim2.new(0, 58, 0, 26), UDim2.new(1, -62, 0, 5))
+        loadButton.MouseButton1Click:Connect(function()
+            local preset = settings.ThemePresets[name]
+            if type(preset) == "table" then
+                applyThemeValues(preset)
+                notify('Loaded theme "' .. name .. '"')
+            end
+        end)
+        deleteButton.MouseButton1Click:Connect(function()
+            confirm('Delete saved theme "' .. name .. '"?', function()
+                settings.ThemePresets[name] = nil
+                saveSoon()
+                refreshThemePresets()
+                notify('Deleted theme "' .. name .. '"')
+            end)
+        end)
+    end
+end
+
+savePresetButton.MouseButton1Click:Connect(function()
+    local name = sanitizeName(presetNameBox.Text)
+    if name == "" then
+        notify("Enter a name for this theme first.")
+        return
+    end
+
+    local function savePreset()
+        settings.ThemePresets[name] = deepCopy(T)
+        saveSoon()
+        refreshThemePresets()
+        presetNameBox.Text = ""
+        notify('Saved theme "' .. name .. '"')
+    end
+
+    if settings.ThemePresets[name] then
+        confirm('A theme named "' .. name .. '" already exists. Overwrite it?', savePreset)
+    else
+        savePreset()
+    end
+end)
+refreshThemePresets()
+
 local settingsScroll = makeScrollPage(settingsPage)
 
 createToggleRow(settingsScroll, "Show GUI on start", settings.ShowOnStart, function(v)
     settings.ShowOnStart = v
     saveSettings()
 end)
+
+do
+    local startupTabs = { "Scripts", "Home & Utilities", "Add Script", "Theme", "Settings" }
+    if not table.find(startupTabs, settings.StartupTab) then
+        settings.StartupTab = "Scripts"
+    end
+
+    local row = newRow(settingsScroll, 36)
+    label("Tab opened on script execution", row,
+        UDim2.new(1, -174, 1, 0), UDim2.new(0, 10, 0, 0))
+    local startupButton = button(settings.StartupTab, "Accent", row,
+        UDim2.new(0, 154, 0, 26), UDim2.new(1, -164, 0, 5))
+    startupButton.MouseButton1Click:Connect(function()
+        local index = table.find(startupTabs, settings.StartupTab) or 1
+        index = (index % #startupTabs) + 1
+        settings.StartupTab = startupTabs[index]
+        startupButton.Text = settings.StartupTab
+        saveSoon()
+        notify("Startup tab: " .. settings.StartupTab)
+    end)
+end
 
 do
     local row = newRow(settingsScroll, 36)
@@ -1991,7 +2999,14 @@ do
 end
 
 local function unload(silent)
+    setFPSUnlocker(false, true)
     saveSettings()
+    if antiAFKConnection then
+        pcall(function() antiAFKConnection:Disconnect() end)
+        antiAFKConnection = nil
+    end
+    stopHideUsernameRuntime()
+
     for _, c in ipairs(connections) do
         pcall(function() c:Disconnect() end)
     end
@@ -2012,7 +3027,7 @@ local function unload(silent)
 end
 
 do
-    local row = newRow(settingsScroll, 36)
+    local row = newRow(homeScroll, 36)
     label("Unload Painter Hub", row, UDim2.new(1, -140, 1, 0), UDim2.new(0, 10, 0, 0))
     local unloadBtn = button("Unload", "Red", row, UDim2.new(0, 110, 0, 26), UDim2.new(1, -120, 0, 5))
     unloadBtn.MouseButton1Click:Connect(function()
@@ -2024,8 +3039,8 @@ do
     local f = make("Frame", {
         Size = UDim2.new(1, 0, 0, 18),
         BackgroundTransparency = 1,
-        LayoutOrder = nextOrder(settingsScroll),
-    }, settingsScroll)
+        LayoutOrder = nextOrder(homeScroll),
+    }, homeScroll)
     label("Scripts folder: " .. SCRIPTS_FOLDER, f, UDim2.new(1, 0, 1, 0), UDim2.new(0, 2, 0, 0), 12, "SubText")
 end
 
@@ -2034,7 +3049,24 @@ env.PainterHubCustom = { Unload = unload }
 applyTheme()
 refreshScripts()
 updateSaveTarget()
-showPage("Scripts")
+refreshThemePresets()
+if not pages[settings.StartupTab] then
+    settings.StartupTab = "Scripts"
+end
+showPage(settings.StartupTab)
+
+if settings.Utilities.FPSUnlocker then
+    recoverPersistedFPSCap()
+    if not setFPSUnlocker(true, true) then
+        fpsToggle.Set(false)
+    end
+end
+if settings.Utilities.AntiAFK and not setAntiAFK(true, true) then
+    antiAFKToggle.Set(false)
+end
+if settings.Utilities.HideUsername and not setHideUsername(true, true) then
+    hideUsernameToggle.Set(false)
+end
 
 if T.Image then
     task.spawn(function() loadImage(false) end)
