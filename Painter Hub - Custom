@@ -1,7 +1,5 @@
 --[[
-    Painter Hub
-    A custom script loader.
-
+    Painter Hub - Custom
     Made by: qqartix
 ]]
 
@@ -109,7 +107,7 @@ local DEFAULT_SETTINGS = {
         Color = "7A5AFF",
         Transparency = 0,
         Gradient = false,
-        GradientColor1 = "FF3B4A", -- legacy compatibility fields
+        GradientColor1 = "FF3B4A",
         GradientColor2 = "8B3DFF",
         GradientTransparency = 0,
         GradientStops = {
@@ -238,7 +236,6 @@ local function saveSettings()
     end)
 end
 
--- Count this launch once. The value is persisted in settings.json.
 settings.TotalExecutions = math.max(0, math.floor(tonumber(settings.TotalExecutions) or 0)) + 1
 
 local saveToken = 0
@@ -387,7 +384,6 @@ GradientUtils.Normalize = function(stops, fallback1, fallback2)
         unique[#unique].Position = 1
     end
 
-    -- Keep only distinct, strictly increasing keypoint positions.
     local final = {}
     for _, stop in ipairs(unique) do
         local previous = final[#final]
@@ -1691,8 +1687,6 @@ end
 local function watchUsernameGuiObject(object)
     if not hideUsernameEnabled or hideUsernameRecords[object] then return end
 
-    -- Standard GUI text is handled along with prompt labels and Humanoid nameplates.
-    -- Property access is guarded because executor/game versions expose different classes.
     local properties = {}
     if object:IsA("TextLabel") or object:IsA("TextButton") then
         properties = { "Text" }
@@ -1720,8 +1714,6 @@ local function watchUsernameGuiObject(object)
             local success, raw = pcall(function() return object[property] end)
             if not success then return end
 
-            -- Ignore the change event caused by our own previous mask write.
-            -- Otherwise the masked value could overwrite the saved original text.
             if record.Applied[property] ~= nil and raw == record.Applied[property] then
                 return
             end
@@ -1835,7 +1827,7 @@ local function setAntiAFK(enabled, silent)
     return true
 end
 
-local fpsToggle, antiAFKToggle, hideUsernameToggle -- shared UI references for utility callbacks.
+local fpsToggle, antiAFKToggle, hideUsernameToggle
 local fpsRuntime = {
     Active = false,
     OriginalCap = nil,
@@ -1860,8 +1852,6 @@ end
 local function stopFPSUnlockerBecauseCapChanged(token)
     if token ~= fpsRuntime.Token or not fpsRuntime.Active then return end
 
-    -- Roblox/executor settings changed the cap externally. Do not write another cap
-    -- here: leave the user's newly selected value alone and only turn off our toggle.
     fpsRuntime.Active = false
     fpsRuntime.OriginalCap = nil
     fpsRuntime.ExpectedCap = nil
@@ -1899,8 +1889,6 @@ local function setFPSUnlocker(enabled, silent)
             return false
         end
 
-        -- Persist the original value before changing the cap. This also lets a later
-        -- execution recover cleanly if the executor stopped without calling Unload.
         settings.Utilities.FPSUnlocker = true
         settings.Utilities.FPSOriginalCap = originalCap
         settings.Utilities.FPSUnlockTargetCap = 0
@@ -1908,7 +1896,6 @@ local function setFPSUnlocker(enabled, silent)
 
         local ok, err = pcall(setter, FPS_UNLOCK_CAP)
         if not ok then
-            -- Best effort rollback if the executor rejects the unlock value.
             pcall(setter, originalCap)
             settings.Utilities.FPSUnlocker = false
             settings.Utilities.FPSOriginalCap = 0
@@ -1926,7 +1913,6 @@ local function setFPSUnlocker(enabled, silent)
         settings.Utilities.FPSUnlocker = true
         saveSoon()
 
-        -- Give the executor time to apply setfpscap before recording the expected value.
         task.spawn(function()
             task.wait(0.25)
             if token ~= fpsRuntime.Token or not fpsRuntime.Active then return end
@@ -1951,7 +1937,7 @@ local function setFPSUnlocker(enabled, silent)
             end
         end)
     else
-        fpsRuntime.Token += 1 -- invalidates any running monitor loop
+        fpsRuntime.Token += 1 
         local originalCap = fpsRuntime.OriginalCap
         fpsRuntime.Active = false
         fpsRuntime.ExpectedCap = nil
@@ -1986,8 +1972,6 @@ local function recoverPersistedFPSCap()
 
     local current = getFPSCap(getter)
     if current and math.abs(current - savedTarget) <= 0.5 and type(setter) == "function" then
-        -- The previous run left the unlock cap active. Restore the saved pre-unlock
-        -- cap before enabling again so we do not mistake the unlocked cap for the old one.
         pcall(setter, savedOriginal)
     end
 end
@@ -2045,8 +2029,6 @@ local function serverHop(mode)
     task.spawn(function()
         local servers, cursor = {}, nil
         local fetchError
-        -- Smallest-server search inspects more pages to improve the odds of finding
-        -- a nearly empty instance; other server filters keep the shorter search.
         local maxPages = (mode == "smallest") and 10 or 3
         for page = 1, maxPages do
             local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
@@ -2088,7 +2070,6 @@ local function serverHop(mode)
                 elseif mode == "normal" then
                     matches = ratio > 0.25 and ratio < 0.75
                 elseif mode == "full" then
-                    -- Full means nearly full but still has a free slot to join.
                     matches = ratio >= 0.75
                 elseif mode == "lowping" then
                     local ping = tonumber(server.ping)
@@ -2274,10 +2255,6 @@ local function formatRuntime(totalSeconds)
     return string.format("%ds", seconds)
 end
 
--- Show the current uninterrupted idle duration. It resets to 0s as soon as
--- the player provides input or moves their character. The counter is separate
--- from the Anti AFK utility and works whether Anti AFK is enabled or disabled.
--- Counting starts immediately after activity stops; any activity resets it.
 local lastActivityAt = SESSION_START_TIME
 local nextMovementCheck = 0
 
@@ -2309,9 +2286,6 @@ connect(UserInputService.InputChanged, function(input)
     end
 end)
 
--- Keyboard InputBegan fires only once when a movement key is pressed. Checking
--- Humanoid.MoveDirection as well means walking continuously keeps the idle
--- timer reset, including mobile thumbsticks and gamepad movement.
 connect(RunService.Heartbeat, function()
     local now = os.clock()
     if now < nextMovementCheck then return end
