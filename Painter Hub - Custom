@@ -5,7 +5,7 @@
     Made by: qqartix
 ]]
 
-local VERSION = "v1.0.7"
+local VERSION = "v1.0.75"
 local SESSION_START_TIME = os.clock()
 
 local env = (getgenv and getgenv()) or _G
