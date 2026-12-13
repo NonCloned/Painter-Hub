@@ -32,6 +32,10 @@ local ROOT_FOLDER = "PainterHubCustom"
 local SCRIPTS_FOLDER = ROOT_FOLDER .. "/Scripts"
 local IMAGES_FOLDER = ROOT_FOLDER .. "/Images"
 local SETTINGS_FILE = ROOT_FOLDER .. "/settings.json"
+local SETTINGS_FILES = {
+    Backup = SETTINGS_FILE .. ".bak",
+    Temp = SETTINGS_FILE .. ".tmp",
+}
 
 local DISCORD_INVITE = "https://discord.gg/bhSx5vdhTx"
 
@@ -109,7 +113,7 @@ local DEFAULT_SETTINGS = {
         Color = "7A5AFF",
         Transparency = 0,
         Gradient = false,
-        GradientColor1 = "FF3B4A",
+        GradientColor1 = "FF3B4A",  
         GradientColor2 = "8B3DFF",
         GradientStops = {
             { Color = "FF3B4A", Position = 0 },
@@ -136,6 +140,167 @@ local function deepCopy(t)
     return out
 end
 
+local GradientPersistence = {}
+
+GradientPersistence.CleanStops = function(stops, fallback1, fallback2)
+    local function cleanHex(value, fallback)
+        local hex = tostring(value or fallback or ""):gsub("#", ""):upper()
+        if #hex == 6 and hex:match("^%x+$") then return hex end
+        local fallbackHex = tostring(fallback or "FF3B4A"):gsub("#", ""):upper()
+        if #fallbackHex == 6 and fallbackHex:match("^%x+$") then return fallbackHex end
+        return "FF3B4A"
+    end
+
+    local firstFallback = cleanHex(fallback1, "FF3B4A")
+    local lastFallback = cleanHex(fallback2, "8B3DFF")
+    local clean = {}
+    if type(stops) == "table" then
+        for index = 1, math.min(#stops, 64) do
+            local stop = stops[index]
+            if type(stop) == "table" then
+                local color = tostring(stop.Color or ""):gsub("#", ""):upper()
+                local position = tonumber(stop.Position)
+                if #color == 6 and color:match("^%x+$") and position and position == position then
+                    table.insert(clean, {
+                        Color = color,
+                        Position = math.clamp(position, 0, 1),
+                    })
+                end
+            end
+        end
+    end
+
+    if #clean < 2 then
+        return {
+            { Color = firstFallback, Position = 0 },
+            { Color = lastFallback, Position = 1 },
+        }
+    end
+
+    table.sort(clean, function(a, b) return a.Position < b.Position end)
+    local unique = {}
+    for _, stop in ipairs(clean) do
+        local previous = unique[#unique]
+        if not previous or stop.Position > previous.Position + 0.0001 then
+            table.insert(unique, { Color = stop.Color, Position = stop.Position })
+        else
+
+            previous.Color = stop.Color
+        end
+    end
+
+    if #unique < 2 then
+        unique = {
+            { Color = firstFallback, Position = 0 },
+            { Color = lastFallback, Position = 1 },
+        }
+    end
+    if unique[1].Position > 0 then
+        table.insert(unique, 1, { Color = unique[1].Color, Position = 0 })
+    else
+        unique[1].Position = 0
+    end
+    if unique[#unique].Position < 1 then
+        table.insert(unique, { Color = unique[#unique].Color, Position = 1 })
+    else
+        unique[#unique].Position = 1
+    end
+
+    if #unique > 8 then
+        local limited = { unique[1] }
+        for i = 2, 7 do
+            if unique[i] and i < #unique then
+                table.insert(limited, unique[i])
+            end
+        end
+        table.insert(limited, unique[#unique])
+        unique = limited
+    end
+    local dense = {}
+    for _, stop in ipairs(unique) do
+        table.insert(dense, { Color = stop.Color, Position = stop.Position })
+    end
+    dense[1].Position = 0
+    dense[#dense].Position = 1
+    return dense
+end
+
+GradientPersistence.PickStops = function(themeData, alternateThemeData)
+    if type(themeData) ~= "table" then return nil end
+
+    local function validCount(stops)
+        if type(stops) ~= "table" then return 0 end
+        local count = 0
+        for index = 1, math.min(#stops, 64) do
+            local stop = stops[index]
+            if type(stop) == "table" then
+                local color = tostring(stop.Color or ""):gsub("#", "")
+                local position = tonumber(stop.Position)
+                if #color == 6 and color:match("^%x+$") and position and position == position then
+                    count += 1
+                end
+            end
+        end
+        return count
+    end
+
+    local sources = { themeData }
+    if type(alternateThemeData) == "table" then
+        table.insert(sources, alternateThemeData)
+    end
+
+    local candidates = {}
+    for sourceIndex, source in ipairs(sources) do
+        for _, field in ipairs({ "GradientStops", "GradientStopsBackup" }) do
+            local stops = source[field]
+            local count = validCount(stops)
+            if count >= 2 then
+                table.insert(candidates, {
+                    Stops = stops,
+                    Count = count,
+                    Expected = tonumber(source.GradientStopCount),
+                    SourceIndex = sourceIndex,
+                    IsPrimary = field == "GradientStops",
+                })
+            end
+        end
+    end
+
+    local currentExpected = tonumber(themeData.GradientStopCount)
+    for _, candidate in ipairs(candidates) do
+        if candidate.SourceIndex == 1 and candidate.IsPrimary
+            and (not currentExpected or candidate.Count == currentExpected) then
+            return GradientPersistence.CleanStops(candidate.Stops, themeData.GradientColor1, themeData.GradientColor2)
+        end
+    end
+
+    for _, candidate in ipairs(candidates) do
+        if candidate.SourceIndex == 1 and not candidate.IsPrimary
+            and (not currentExpected or candidate.Count >= currentExpected) then
+            return GradientPersistence.CleanStops(candidate.Stops, themeData.GradientColor1, themeData.GradientColor2)
+        end
+    end
+    for _, candidate in ipairs(candidates) do
+        if candidate.SourceIndex > 1 and candidate.Expected
+            and candidate.Count == candidate.Expected then
+            return GradientPersistence.CleanStops(candidate.Stops,
+                alternateThemeData.GradientColor1, alternateThemeData.GradientColor2)
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        if a.Count ~= b.Count then return a.Count > b.Count end
+        if a.SourceIndex ~= b.SourceIndex then return a.SourceIndex < b.SourceIndex end
+        return a.IsPrimary and not b.IsPrimary
+    end)
+    if candidates[1] then
+        local source = sources[candidates[1].SourceIndex]
+        return GradientPersistence.CleanStops(candidates[1].Stops,
+            source.GradientColor1, source.GradientColor2)
+    end
+    return GradientPersistence.CleanStops(nil, themeData.GradientColor1, themeData.GradientColor2)
+end
+
 local function mergeInto(dst, src)
     for k, v in pairs(src) do
         if type(v) == "table" and type(dst[k]) == "table" then
@@ -148,30 +313,46 @@ end
 
 local settings = deepCopy(DEFAULT_SETTINGS)
 do
-    local ok, data = pcall(function()
-        if isfile(SETTINGS_FILE) then
-            return HttpService:JSONDecode(readfile(SETTINGS_FILE))
-        end
-    end)
-    if ok and type(data) == "table" then
+    local data
+    local function readSettingsFile(path)
+        local ok, decoded = pcall(function()
+            if isfile(path) then
+                return HttpService:JSONDecode(readfile(path))
+            end
+            return nil
+        end)
+        if ok and type(decoded) == "table" then return decoded end
+        return nil
+    end
+
+    data = readSettingsFile(SETTINGS_FILE)
+    local backupData = readSettingsFile(SETTINGS_FILES.Backup)
+    if not data then
+        data = backupData
+        backupData = nil
+    end
+
+    if type(data) == "table" then
+        local loadedThemeStops = type(data.Theme) == "table"
+            and GradientPersistence.PickStops(data.Theme, backupData and backupData.Theme) or nil
         mergeInto(settings, data)
-        if type(data.Theme) == "table" and type(data.Theme.GradientStops) ~= "table" then
-            settings.Theme.GradientStops = {
-                { Color = tostring(settings.Theme.GradientColor1 or "FF3B4A"), Position = 0 },
-                { Color = tostring(settings.Theme.GradientColor2 or "8B3DFF"), Position = 1 },
-            }
+        if loadedThemeStops then
+
+            settings.Theme.GradientStops = deepCopy(loadedThemeStops)
         end
+        if type(data.Theme) == "table" and type(data.Theme.GradientStops) ~= "table" then
+            settings.Theme.GradientStops = GradientPersistence.PickStops(data.Theme)
+        end
+
         if type(data.ScriptOrder) == "table" then
             for key, order in pairs(data.ScriptOrder) do
                 if type(key) == "string" and type(order) == "table" then
                     local cleanOrder = {}
-
                     for _, name in ipairs(order) do
                         if type(name) == "string" then
                             table.insert(cleanOrder, name)
                         end
                     end
-
                     settings.ScriptOrder[key] = cleanOrder
                 end
             end
@@ -200,12 +381,11 @@ do
                 if cleanName ~= "" and type(preset) == "table" then
                     local cleanPreset = deepCopy(DEFAULT_SETTINGS.Theme)
                     mergeInto(cleanPreset, preset)
-                    if type(preset.GradientStops) ~= "table" then
-                        cleanPreset.GradientStops = {
-                            { Color = tostring(preset.GradientColor1 or cleanPreset.GradientColor1), Position = 0 },
-                            { Color = tostring(preset.GradientColor2 or cleanPreset.GradientColor2), Position = 1 },
-                        }
-                    end
+                    local backupPreset = backupData and type(backupData.ThemePresets) == "table"
+                        and backupData.ThemePresets[cleanName] or nil
+                    cleanPreset.GradientStops = deepCopy(GradientPersistence.PickStops(preset, backupPreset))
+                    cleanPreset.GradientColor1 = cleanPreset.GradientStops[1].Color
+                    cleanPreset.GradientColor2 = cleanPreset.GradientStops[#cleanPreset.GradientStops].Color
                     settings.ThemePresets[cleanName] = cleanPreset
                 end
             end
@@ -231,10 +411,112 @@ settings.MobileButtonPosition.XOffset = math.clamp(tonumber(settings.MobileButto
 settings.MobileButtonPosition.YScale = math.clamp(tonumber(settings.MobileButtonPosition.YScale) or 0.5, 0, 1)
 settings.MobileButtonPosition.YOffset = math.clamp(tonumber(settings.MobileButtonPosition.YOffset) or -23, -2000, 2000)
 
+GradientPersistence.MakeTheme = function(source)
+    local output = deepCopy(source or DEFAULT_SETTINGS.Theme)
+    local stops = GradientPersistence.CleanStops(
+        output.GradientStops,
+        output.GradientColor1 or DEFAULT_SETTINGS.Theme.GradientColor1,
+        output.GradientColor2 or DEFAULT_SETTINGS.Theme.GradientColor2
+    )
+    output.GradientStops = deepCopy(stops)
+    output.GradientColor1 = stops[1].Color
+    output.GradientColor2 = stops[#stops].Color
+
+    output.GradientStopsBackup = deepCopy(stops)
+    output.GradientStopCount = #stops
+    output.GradientDataVersion = 2
+    return output
+end
+
 local function saveSettings()
-    pcall(function()
-        writefile(SETTINGS_FILE, HttpService:JSONEncode(settings))
+    local ok, err = pcall(function()
+        local snapshot = deepCopy(settings)
+        snapshot.Theme = GradientPersistence.MakeTheme(settings.Theme)
+        snapshot.ThemePresets = {}
+        for name, preset in pairs(settings.ThemePresets or {}) do
+            if type(name) == "string" and type(preset) == "table" then
+                snapshot.ThemePresets[name] = GradientPersistence.MakeTheme(preset)
+            end
+        end
+
+        local encoded = HttpService:JSONEncode(snapshot)
+         
+        local decoded = HttpService:JSONDecode(encoded)
+        assert(type(decoded) == "table" and type(decoded.Theme) == "table", "settings verification failed")
+        assert(type(decoded.Theme.GradientStops) == "table"
+            and #decoded.Theme.GradientStops == decoded.Theme.GradientStopCount,
+            "current gradient verification failed")
+        for name, preset in pairs(decoded.ThemePresets or {}) do
+            assert(type(preset.GradientStops) == "table"
+                and #preset.GradientStops == preset.GradientStopCount,
+                "saved gradient verification failed for " .. tostring(name))
+        end
+
+        writefile(SETTINGS_FILES.Temp, encoded)
+        local tempDecoded = HttpService:JSONDecode(readfile(SETTINGS_FILES.Temp))
+        assert(type(tempDecoded) == "table" and type(tempDecoded.ThemePresets) == "table",
+            "temporary settings file could not be verified")
+
+        local existing = nil
+        pcall(function()
+            if isfile(SETTINGS_FILE) then existing = readfile(SETTINGS_FILE) end
+        end)
+        if type(existing) == "string" and #existing > 0 then
+            local oldDecodeOK, oldDecoded = pcall(function()
+                return HttpService:JSONDecode(existing)
+            end)
+            local function savedThemeIsComplete(savedTheme)
+                if type(savedTheme) ~= "table" or type(savedTheme.GradientStops) ~= "table" then
+                    return false
+                end
+                local count = #savedTheme.GradientStops
+                local expected = tonumber(savedTheme.GradientStopCount)
+                if count < 2 or (expected and count ~= expected) then return false end
+                for index = 1, count do
+                    local stop = savedTheme.GradientStops[index]
+                    local color = type(stop) == "table" and tostring(stop.Color or "") or ""
+                    local position = type(stop) == "table" and tonumber(stop.Position) or nil
+                    if #color:gsub("#", "") ~= 6 or not color:gsub("#", ""):match("^%x+$")
+                        or not position then
+                        return false
+                    end
+                end
+                return true
+            end
+            local oldValid = oldDecodeOK and type(oldDecoded) == "table"
+                and savedThemeIsComplete(oldDecoded.Theme)
+            if oldValid then
+                for _, oldPreset in pairs(oldDecoded.ThemePresets or {}) do
+                    if not savedThemeIsComplete(oldPreset) then
+                        oldValid = false
+                        break
+                    end
+                end
+            end
+            if oldValid then
+                pcall(writefile, SETTINGS_FILES.Backup, existing)
+            end
+        end
+
+        writefile(SETTINGS_FILE, encoded)
+        local finalDecoded = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+        assert(type(finalDecoded) == "table" and type(finalDecoded.Theme) == "table",
+            "final settings file could not be verified")
+        assert(type(finalDecoded.Theme.GradientStops) == "table"
+            and #finalDecoded.Theme.GradientStops == finalDecoded.Theme.GradientStopCount,
+            "final gradient data did not persist correctly")
     end)
+    if not ok then
+        warn("[PainterHub] Settings save failed: " .. tostring(err))
+         
+        pcall(function()
+            if isfile(SETTINGS_FILES.Backup) then
+                writefile(SETTINGS_FILE, readfile(SETTINGS_FILES.Backup))
+            end
+        end)
+        return false
+    end
+    return true
 end
 
 settings.TotalExecutions = math.max(0, math.floor(tonumber(settings.TotalExecutions) or 0)) + 1
@@ -434,7 +716,7 @@ GradientUtils.Normalize = function(stops, fallback1, fallback2)
     return final
 end
 
-T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
+T.GradientStops = GradientUtils.Normalize(deepCopy(T.GradientStops), T.GradientColor1, T.GradientColor2)
 T.GradientColor1 = T.GradientStops[1].Color
 T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
 
@@ -1845,7 +2127,7 @@ local function setAntiAFK(enabled, silent)
     return true
 end
 
-local fpsToggle, antiAFKToggle, hideUsernameToggle
+local fpsToggle, antiAFKToggle, hideUsernameToggle  
 local fpsRuntime = {
     Active = false,
     OriginalCap = nil,
@@ -1914,6 +2196,7 @@ local function setFPSUnlocker(enabled, silent)
 
         local ok, err = pcall(setter, FPS_UNLOCK_CAP)
         if not ok then
+             
             pcall(setter, originalCap)
             settings.Utilities.FPSUnlocker = false
             settings.Utilities.FPSOriginalCap = 0
@@ -1955,7 +2238,7 @@ local function setFPSUnlocker(enabled, silent)
             end
         end)
     else
-        fpsRuntime.Token += 1
+        fpsRuntime.Token += 1  
         local originalCap = fpsRuntime.OriginalCap
         fpsRuntime.Active = false
         fpsRuntime.ExpectedCap = nil
@@ -1990,6 +2273,7 @@ local function recoverPersistedFPSCap()
 
     local current = getFPSCap(getter)
     if current and math.abs(current - savedTarget) <= 0.5 and type(setter) == "function" then
+
         pcall(setter, savedOriginal)
     end
 end
@@ -2047,6 +2331,7 @@ local function serverHop(mode)
     task.spawn(function()
         local servers, cursor = {}, nil
         local fetchError
+
         local maxPages = (mode == "smallest") and 10 or 3
         for page = 1, maxPages do
             local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
@@ -2088,6 +2373,7 @@ local function serverHop(mode)
                 elseif mode == "normal" then
                     matches = ratio > 0.25 and ratio < 0.75
                 elseif mode == "full" then
+                     
                     matches = ratio >= 0.75
                 elseif mode == "lowping" then
                     local ping = tonumber(server.ping)
@@ -3027,6 +3313,8 @@ connect(UserInputService.InputEnded, function(input)
     if isTouchEnd or isMouseEnd then
         gradientDragState = nil
         themeUI.Scroll.ScrollingEnabled = true
+        T.GradientColor1 = T.GradientStops[1].Color
+        T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
         saveSoon()
         themeUI.RefreshGradientEditor()
     end
@@ -3103,6 +3391,8 @@ themeUI.RefreshGradientEditor = function()
             math.floor(math.clamp(b, 0, 255) + 0.5)
         ))
         T.GradientStops[selectedIndex].Color = hex
+        T.GradientColor1 = T.GradientStops[1].Color
+        T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
         themeUI.SelectedColorPicker.Set(hex)
         themeUI.RefreshGradientPreview(false)
         applyBackdrop()
@@ -3287,7 +3577,9 @@ do
     local resetBtn = button("Reset", "Red", row, UDim2.new(0, 90, 0, 26), UDim2.new(1, -100, 0, 5))
     resetBtn.MouseButton1Click:Connect(function()
         confirm("Reset all theme settings to default?", function()
-            for k, val in pairs(DEFAULT_SETTINGS.Theme) do T[k] = val end
+            for k, val in pairs(DEFAULT_SETTINGS.Theme) do
+                T[k] = (type(val) == "table") and deepCopy(val) or val
+            end
             bgImage.Image = ""
             themeUI.MainPicker.Set(T.Color)
             themeUI.TransSlider.Set(T.Transparency)
@@ -3355,7 +3647,9 @@ themeUI.ApplyValues = function(source)
     end
 
     T.Transparency = math.clamp(T.Transparency, 0, 0.9)
-    if type(source.GradientStops) ~= "table" then
+    if type(source.GradientStops) == "table" then
+        T.GradientStops = deepCopy(source.GradientStops)
+    else
         T.GradientStops = {
             { Color = T.GradientColor1, Position = 0 },
             { Color = T.GradientColor2, Position = 1 },
@@ -3426,10 +3720,18 @@ themeUI.LoadThemeTextButton = button("Load Pasted", "Green", themeUI.ShareButton
     UDim2.new(0, 112, 0, 26), UDim2.new(1, -120, 0, 5))
 
 themeUI.CopyThemeTextButton.MouseButton1Click:Connect(function()
+    local shareTheme = deepCopy(T)
+    shareTheme.GradientStops = GradientPersistence.CleanStops(
+        shareTheme.GradientStops, shareTheme.GradientColor1, shareTheme.GradientColor2
+    )
+    shareTheme.GradientColor1 = shareTheme.GradientStops[1].Color
+    shareTheme.GradientColor2 = shareTheme.GradientStops[#shareTheme.GradientStops].Color
     local payload = {
         Format = "PainterHubTheme",
-        Version = 1,
-        Theme = deepCopy(T),
+        Version = 2,
+        Theme = shareTheme,
+        GradientStopCount = #shareTheme.GradientStops,
+        GradientStopsBackup = deepCopy(shareTheme.GradientStops),
     }
     local encoded = HttpService:JSONEncode(payload)
     themeUI.ShareTextBox.Text = encoded
@@ -3452,6 +3754,17 @@ themeUI.LoadThemeTextButton.MouseButton1Click:Connect(function()
         notify("The pasted text doesn't contain a theme.", 4)
         return
     end
+    local importedCount = tonumber(decoded.GradientStopCount)
+    if type(importedTheme.GradientStops) ~= "table"
+        or (importedCount and #importedTheme.GradientStops < importedCount) then
+        local backupStops = decoded.GradientStopsBackup or importedTheme.GradientStopsBackup
+        if type(backupStops) == "table" then
+            importedTheme.GradientStops = deepCopy(backupStops)
+        end
+    end
+    importedTheme.GradientStops = GradientPersistence.CleanStops(
+        importedTheme.GradientStops, importedTheme.GradientColor1, importedTheme.GradientColor2
+    )
     confirm("Load this shared theme? Your current theme settings will be replaced.", function()
         themeUI.ApplyValues(importedTheme)
         notify("Shared theme loaded successfully")
@@ -3503,16 +3816,32 @@ themeUI.RefreshPresets = function()
         end)
         updateButton.MouseButton1Click:Connect(function()
             confirm('Are you sure you want to update ' .. name .. ' theme? This will reset your previous saved theme.', function()
-                settings.ThemePresets[name] = deepCopy(T)
-                saveSoon()
+                local savedTheme = deepCopy(T)
+                savedTheme.GradientStops = GradientPersistence.CleanStops(
+                    savedTheme.GradientStops, savedTheme.GradientColor1, savedTheme.GradientColor2
+                )
+                savedTheme.GradientColor1 = savedTheme.GradientStops[1].Color
+                savedTheme.GradientColor2 = savedTheme.GradientStops[#savedTheme.GradientStops].Color
+                local previousPreset = settings.ThemePresets[name]
+                settings.ThemePresets[name] = savedTheme
+                if not saveSettings() then
+                    settings.ThemePresets[name] = previousPreset
+                    notify('Could not save theme "' .. name .. '". Your previous saved copy was kept.', 5)
+                    return
+                end
                 notify('Updated theme "' .. name .. '"')
                 themeUI.RefreshPresets()
             end)
         end)
         deleteButton.MouseButton1Click:Connect(function()
             confirm('Delete saved theme "' .. name .. '"?', function()
+                local previousPreset = settings.ThemePresets[name]
                 settings.ThemePresets[name] = nil
-                saveSoon()
+                if not saveSettings() then
+                    settings.ThemePresets[name] = previousPreset
+                    notify('Could not delete theme "' .. name .. '" because settings could not be saved.', 5)
+                    return
+                end
                 themeUI.RefreshPresets()
                 notify('Deleted theme "' .. name .. '"')
             end)
@@ -3528,8 +3857,19 @@ themeUI.SavePresetButton.MouseButton1Click:Connect(function()
     end
 
     local function savePreset()
-        settings.ThemePresets[name] = deepCopy(T)
-        saveSoon()
+        local savedTheme = deepCopy(T)
+        savedTheme.GradientStops = GradientPersistence.CleanStops(
+            savedTheme.GradientStops, savedTheme.GradientColor1, savedTheme.GradientColor2
+        )
+        savedTheme.GradientColor1 = savedTheme.GradientStops[1].Color
+        savedTheme.GradientColor2 = savedTheme.GradientStops[#savedTheme.GradientStops].Color
+        local previousPreset = settings.ThemePresets[name]
+        settings.ThemePresets[name] = savedTheme
+        if not saveSettings() then
+            settings.ThemePresets[name] = previousPreset
+            notify('Could not save theme "' .. name .. '". Check executor file access.', 5)
+            return
+        end
         themeUI.RefreshPresets()
         themeUI.PresetNameBox.Text = ""
         notify('Saved theme "' .. name .. '"')
