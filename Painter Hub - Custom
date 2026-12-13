@@ -5,7 +5,7 @@
     Made by: qqartix
 ]]
 
-local VERSION = "v1.0.5"
+local VERSION = "v1.0.7"
 local SESSION_START_TIME = os.clock()
 
 local env = (getgenv and getgenv()) or _G
@@ -18,6 +18,7 @@ local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local GuiService = game:GetService("GuiService")
 local TextService = game:GetService("TextService")
 local Players = game:GetService("Players")
@@ -108,8 +109,13 @@ local DEFAULT_SETTINGS = {
         Color = "7A5AFF",
         Transparency = 0,
         Gradient = false,
-        GradientColor1 = "FF3B4A",
+        GradientColor1 = "FF3B4A", -- legacy compatibility fields
         GradientColor2 = "8B3DFF",
+        GradientTransparency = 0,
+        GradientStops = {
+            { Color = "FF3B4A", Position = 0 },
+            { Color = "8B3DFF", Position = 1 },
+        },
         GradientRotation = 45,
         Image = false,
         ImageSource = "",
@@ -150,6 +156,12 @@ do
     end)
     if ok and type(data) == "table" then
         mergeInto(settings, data)
+        if type(data.Theme) == "table" and type(data.Theme.GradientStops) ~= "table" then
+            settings.Theme.GradientStops = {
+                { Color = tostring(settings.Theme.GradientColor1 or "FF3B4A"), Position = 0 },
+                { Color = tostring(settings.Theme.GradientColor2 or "8B3DFF"), Position = 1 },
+            }
+        end
         if type(data.ScriptOrder) == "table" then
             for key, order in pairs(data.ScriptOrder) do
                 if type(key) == "string" and type(order) == "table" then
@@ -189,6 +201,12 @@ do
                 if cleanName ~= "" and type(preset) == "table" then
                     local cleanPreset = deepCopy(DEFAULT_SETTINGS.Theme)
                     mergeInto(cleanPreset, preset)
+                    if type(preset.GradientStops) ~= "table" then
+                        cleanPreset.GradientStops = {
+                            { Color = tostring(preset.GradientColor1 or cleanPreset.GradientColor1), Position = 0 },
+                            { Color = tostring(preset.GradientColor2 or cleanPreset.GradientColor2), Position = 1 },
+                        }
+                    end
                     settings.ThemePresets[cleanName] = cleanPreset
                 end
             end
@@ -308,6 +326,111 @@ local function fromHex(s)
     return nil
 end
 
+local GradientUtils = { MaxStops = 8 }
+
+GradientUtils.Normalize = function(stops, fallback1, fallback2)
+    local fallbackFirst = toHex(fromHex(fallback1) or fromHex("FF3B4A"))
+    local fallbackLast = toHex(fromHex(fallback2) or fromHex("8B3DFF"))
+    local clean = {}
+    if type(stops) == "table" then
+        for _, stop in ipairs(stops) do
+            if #clean >= GradientUtils.MaxStops then break end
+            if type(stop) == "table" then
+                local color = fromHex(stop.Color)
+                local position = tonumber(stop.Position)
+                if color and position then
+                    table.insert(clean, {
+                        Color = toHex(color),
+                        Position = math.clamp(position, 0, 1),
+                    })
+                end
+            end
+        end
+    end
+
+    if #clean < 2 then
+        local first = fromHex(fallback1) or fromHex("FF3B4A")
+        local last = fromHex(fallback2) or fromHex("8B3DFF")
+        clean = {
+            { Color = toHex(first), Position = 0 },
+            { Color = toHex(last), Position = 1 },
+        }
+    end
+
+    table.sort(clean, function(a, b) return a.Position < b.Position end)
+
+    local unique = {}
+    for _, stop in ipairs(clean) do
+        local previous = unique[#unique]
+        if not previous or stop.Position > previous.Position + 0.0001 then
+            table.insert(unique, stop)
+        else
+            previous.Color = stop.Color
+        end
+    end
+
+    if #unique < 2 then
+        unique = {
+            { Color = fallbackFirst, Position = 0 },
+            { Color = fallbackLast, Position = 1 },
+        }
+    end
+
+    if unique[1].Position > 0 then
+        table.insert(unique, 1, { Color = unique[1].Color, Position = 0 })
+    else
+        unique[1].Position = 0
+    end
+    if unique[#unique].Position < 1 then
+        table.insert(unique, { Color = unique[#unique].Color, Position = 1 })
+    else
+        unique[#unique].Position = 1
+    end
+
+    -- Keep only distinct, strictly increasing keypoint positions.
+    local final = {}
+    for _, stop in ipairs(unique) do
+        local previous = final[#final]
+        if not previous or stop.Position > previous.Position + 0.0001 then
+            table.insert(final, { Color = stop.Color, Position = stop.Position })
+        elseif stop.Position >= 0.9999 then
+            previous.Position = 1
+            previous.Color = stop.Color
+        end
+    end
+    if #final < 2 then
+        final = {
+            { Color = fallbackFirst, Position = 0 },
+            { Color = fallbackLast, Position = 1 },
+        }
+    end
+    final[1].Position = 0
+    final[#final].Position = 1
+    if #final > GradientUtils.MaxStops then
+        local limited = { final[1] }
+        for i = 2, GradientUtils.MaxStops - 1 do
+            table.insert(limited, final[i])
+        end
+        table.insert(limited, final[#final])
+        final = limited
+    end
+    return final
+end
+
+T.GradientTransparency = math.clamp(tonumber(T.GradientTransparency) or 0, 0, 1)
+T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
+T.GradientColor1 = T.GradientStops[1].Color
+T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
+
+GradientUtils.BuildColorSequence = function()
+    local keypoints = {}
+    for _, stop in ipairs(T.GradientStops) do
+        local color = fromHex(stop.Color) or Color3.new(1, 1, 1)
+        table.insert(keypoints, ColorSequenceKeypoint.new(stop.Position, color))
+    end
+    return ColorSequence.new(keypoints)
+end
+
 local function getGuiParent()
     if gethui then
         local ok, hui = pcall(gethui)
@@ -375,10 +498,8 @@ local function applyEntry(inst, e)
         if T.Gradient then
             inst.BackgroundColor3 = Color3.new(1, 1, 1)
             e.grad.Enabled = true
-            e.grad.Color = ColorSequence.new(
-                fromHex(T.GradientColor1) or Color3.new(1, 1, 1),
-                fromHex(T.GradientColor2) or Color3.new(1, 1, 1)
-            )
+            e.grad.Color = GradientUtils.BuildColorSequence()
+            e.grad.Transparency = NumberSequence.new(T.GradientTransparency)
             e.grad.Rotation = T.GradientRotation
         else
             e.grad.Enabled = false
@@ -398,10 +519,8 @@ local function applyBackdrop()
     if T.Gradient then
         bgFrame.BackgroundColor3 = Color3.new(1, 1, 1)
         bgGradient.Enabled = true
-        bgGradient.Color = ColorSequence.new(
-            fromHex(T.GradientColor1) or Color3.new(1, 1, 1),
-            fromHex(T.GradientColor2) or Color3.new(1, 1, 1)
-        )
+        bgGradient.Color = GradientUtils.BuildColorSequence()
+        bgGradient.Transparency = NumberSequence.new(T.GradientTransparency)
         bgGradient.Rotation = T.GradientRotation
     else
         bgGradient.Enabled = false
@@ -535,14 +654,14 @@ local function makeDraggable(handle, target)
     end)
 end
 
-local CARD_H = 40
-local OFFSCREEN = UDim2.new(0, 340, 0, 0)
+local CARD_H = isMobile and 32 or 40
+local OFFSCREEN = UDim2.new(0, isMobile and 264 or 340, 0, 0)
 
 local notifHolder = make("Frame", {
     Name = "Notifications",
     AnchorPoint = Vector2.new(1, isMobile and 0 or 1),
     Position = isMobile and UDim2.new(1, -14, 0, 14) or UDim2.new(1, -14, 1, -14),
-    Size = UDim2.new(0, 300, 0, 420),
+    Size = UDim2.new(0, isMobile and 224 or 300, 0, isMobile and 126 or 420),
     BackgroundTransparency = 1,
 }, screenGui)
 make("UIListLayout", {
@@ -597,12 +716,12 @@ local function notify(text, duration)
     local msgLabel = make("TextLabel", {
         Text = text,
         Font = Enum.Font.GothamMedium,
-        TextSize = 13,
+        TextSize = isMobile and 11 or 13,
         TextWrapped = true,
         TextXAlignment = Enum.TextXAlignment.Left,
         BackgroundTransparency = 1,
-        Size = UDim2.new(1, -20, 1, -6),
-        Position = UDim2.new(0, 10, 0, 0),
+        Size = UDim2.new(1, -16, 1, -6),
+        Position = UDim2.new(0, 8, 0, 0),
     }, card)
     themed(msgLabel, { text = "Text" })
 
@@ -617,15 +736,15 @@ local function notify(text, duration)
     themed(stroke, { stroke = "Accent" })
 
     local bar = make("Frame", {
-        Size = UDim2.new(1, -20, 0, 2),
-        Position = UDim2.new(0, 10, 1, -4),
+        Size = UDim2.new(1, -16, 0, 2),
+        Position = UDim2.new(0, 8, 1, -4),
         BorderSizePixel = 0,
     }, card)
     themed(bar, { bg = "Accent" })
 
     local entry = { wrapper = wrapper, card = card }
     table.insert(activeNotifs, entry)
-    if #activeNotifs > 6 then dismissNotif(activeNotifs[1]) end
+    if #activeNotifs > (isMobile and 3 or 6) then dismissNotif(activeNotifs[1]) end
 
     clickBtn.MouseButton1Click:Connect(function() dismissNotif(entry) end)
 
@@ -827,13 +946,32 @@ end)
 local themePage = addTab("Theme")
 local settingsPage = addTab("Settings")
 local orderedTabs = { "Home & Utilities", "Scripts", "Add Script", "Theme", "Settings" }
-for index, name in ipairs(orderedTabs) do
-    local tabButton = tabButtons[name]
-    if tabButton then
-        tabButton.LayoutOrder = index
-        tabButton.TextSize = 12
-        tabButton.Size = UDim2.new(0, name == "Home & Utilities" and 116 or 68, 1, 0)
+do
+    local function updateTabButtonSizes()
+        local totalWeight = 0
+        local weights = {}
+        for index, name in ipairs(orderedTabs) do
+            local weight = math.max(#name, 7)
+            weights[name] = weight
+            totalWeight += weight
+            local tabButton = tabButtons[name]
+            if tabButton then tabButton.LayoutOrder = index end
+        end
+
+        for _, name in ipairs(orderedTabs) do
+            local tabButton = tabButtons[name]
+            if tabButton then
+                local ratio = weights[name] / totalWeight
+                local totalGap = (#orderedTabs - 1) * 6
+                tabButton.Size = UDim2.new(ratio, -totalGap * ratio, 1, 0)
+                tabButton.TextSize = 12
+                tabButton.TextScaled = false
+            end
+        end
     end
+    updateTabButtonSizes()
+    connect(tabBar:GetPropertyChangedSignal("AbsoluteSize"), updateTabButtonSizes)
+    task.defer(updateTabButtonSizes)
 end
 
 local function menuHint()
@@ -2025,6 +2163,7 @@ local function getCurrentGameName()
 end
 
 local homeScroll = makeScrollPage(homePage)
+do
 header(homeScroll, "HOME")
 
 local gameNameRow = newRow(homeScroll, 36)
@@ -2077,9 +2216,46 @@ local runtimeRow = newRow(homeScroll, 30)
 local runtimeLabel = label("Run time: 0s", runtimeRow,
     UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
 
+local idleRow = newRow(homeScroll, 30)
+local idleLabel = label("Idle time: 0s", idleRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
 local executionsRow = newRow(homeScroll, 30)
 label("Total Executions: " .. tostring(settings.TotalExecutions), executionsRow,
     UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
+local fpsCounterRow = newRow(homeScroll, 30)
+local fpsCounterLabel = label("FPS: --", fpsCounterRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
+local pingCounterRow = newRow(homeScroll, 30)
+local pingCounterLabel = label("Ping: --ms", pingCounterRow,
+    UDim2.new(1, -20, 1, 0), UDim2.new(0, 10, 0, 0))
+
+local fpsFrameCount, fpsElapsed = 0, 0
+connect(RunService.RenderStepped, function(deltaTime)
+    fpsFrameCount += 1
+    fpsElapsed += deltaTime
+    if fpsElapsed >= 0.5 then
+        local measuredFPS = math.floor((fpsFrameCount / math.max(fpsElapsed, 0.001)) + 0.5)
+        fpsCounterLabel.Text = "FPS: " .. tostring(measuredFPS)
+        fpsFrameCount, fpsElapsed = 0, 0
+    end
+end)
+
+task.spawn(function()
+    while screenGui.Parent and pingCounterLabel.Parent do
+        local ok, pingSeconds = pcall(function()
+            return LocalPlayer:GetNetworkPing()
+        end)
+        if ok and type(pingSeconds) == "number" and pingSeconds >= 0 then
+            pingCounterLabel.Text = "Ping: " .. tostring(math.floor(pingSeconds * 1000 + 0.5)) .. "ms"
+        else
+            pingCounterLabel.Text = "Ping: --ms"
+        end
+        task.wait(1)
+    end
+end)
 
 local function formatRuntime(totalSeconds)
     totalSeconds = math.max(0, math.floor(totalSeconds))
@@ -2098,9 +2274,75 @@ local function formatRuntime(totalSeconds)
     return string.format("%ds", seconds)
 end
 
+-- Show the current uninterrupted idle duration. It resets to 0s as soon as
+-- the player provides input or moves their character. The counter is separate
+-- from the Anti AFK utility and works whether Anti AFK is enabled or disabled.
+-- Counting starts immediately after activity stops; any activity resets it.
+local lastActivityAt = SESSION_START_TIME
+local nextMovementCheck = 0
+
+local function markUserActivity()
+    lastActivityAt = os.clock()
+    if idleLabel and idleLabel.Parent then
+        idleLabel.Text = "Idle time: 0s"
+    end
+end
+
+connect(UserInputService.InputBegan, function(input)
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.Keyboard
+        or inputType == Enum.UserInputType.MouseButton1
+        or inputType == Enum.UserInputType.MouseButton2
+        or inputType == Enum.UserInputType.Touch
+        or tostring(inputType):find("Gamepad", 1, true) then
+        markUserActivity()
+    end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.MouseMovement
+        or inputType == Enum.UserInputType.MouseWheel
+        or inputType == Enum.UserInputType.Touch
+        or tostring(inputType):find("Gamepad", 1, true) then
+        markUserActivity()
+    end
+end)
+
+-- Keyboard InputBegan fires only once when a movement key is pressed. Checking
+-- Humanoid.MoveDirection as well means walking continuously keeps the idle
+-- timer reset, including mobile thumbsticks and gamepad movement.
+connect(RunService.Heartbeat, function()
+    local now = os.clock()
+    if now < nextMovementCheck then return end
+    nextMovementCheck = now + 0.1
+
+    local character = LocalPlayer.Character
+    if not character then return end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        local ok, moving = pcall(function()
+            return humanoid.MoveDirection.Magnitude > 0.05
+        end)
+        if ok and moving then
+            markUserActivity()
+        end
+    end
+end)
+
+local function updateIdleLabel(now)
+    now = now or os.clock()
+    local idleDuration = math.max(0, now - lastActivityAt)
+
+    idleLabel.Text = "Idle time: " .. formatRuntime(idleDuration)
+end
+
 local function updateRuntimeLabel()
-    local elapsed = os.clock() - SESSION_START_TIME
+    local now = os.clock()
+    local elapsed = now - SESSION_START_TIME
     runtimeLabel.Text = "Run time: " .. formatRuntime(elapsed)
+    updateIdleLabel(now)
 end
 
 updateRuntimeLabel()
@@ -2119,7 +2361,7 @@ end)
 antiAFKToggle = createToggleRow(homeScroll, "Anti AFK", settings.Utilities.AntiAFK, function(enabled)
     if not setAntiAFK(enabled) then antiAFKToggle.Set(false) end
 end)
-hideUsernameToggle = createToggleRow(homeScroll, "Hide Username (local GUI text only)",
+hideUsernameToggle = createToggleRow(homeScroll, "Hide Username",
     settings.Utilities.HideUsername, function(enabled)
         if not setHideUsername(enabled) then hideUsernameToggle.Set(false) end
     end)
@@ -2143,6 +2385,7 @@ local serverHopHint = newRow(homeScroll, 28)
 local serverHopHintLabel = label("Smallest searches up to 10 pages and picks the fewest players. Full = 75%+ occupied. Low Ping needs ping data.", serverHopHint,
     UDim2.new(1, -16, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
 serverHopHintLabel.TextWrapped = true
+end
 
 local function thumb(id)
     return "rbxthumb://type=Asset&id=" .. id .. "&w=150&h=150"
@@ -2609,45 +2852,204 @@ local function loadImage(force)
     return resolved ~= nil
 end
 
-local themeScroll = makeScrollPage(themePage)
+local themeUI = {}
+do
+themeUI.Scroll = makeScrollPage(themePage)
 
-header(themeScroll, "COLORS")
-local mainPicker = createColorPicker(themeScroll, "Main color (everything else follows)", T.Color, function(hex)
+header(themeUI.Scroll, "COLORS")
+themeUI.MainPicker = createColorPicker(themeUI.Scroll, "Main color (everything else follows)", T.Color, function(hex)
     T.Color = hex
     applyTheme()
     saveSoon()
 end)
 
-local transSlider = createSliderRow(themeScroll, "GUI transparency (max 90%)", 0, 0.9, T.Transparency, pct, function(v)
+themeUI.TransSlider = createSliderRow(themeUI.Scroll, "GUI transparency (max 90%)", 0, 0.9, T.Transparency, pct, function(v)
     T.Transparency = v
     applyTheme()
     saveSoon()
 end)
 
-header(themeScroll, "BACKGROUND GRADIENT")
-local gradToggle = createToggleRow(themeScroll, "Enable gradient", T.Gradient, function(v)
+header(themeUI.Scroll, "BACKGROUND GRADIENT")
+themeUI.GradientToggle = createToggleRow(themeUI.Scroll, "Enable gradient", T.Gradient, function(v)
     T.Gradient = v
     applyBackdrop()
     saveSoon()
 end)
-local grad1 = createColorPicker(themeScroll, "Gradient color 1", T.GradientColor1, function(hex)
-    T.GradientColor1 = hex
+themeUI.GradientTransparency = createSliderRow(themeUI.Scroll, "Gradient transparency", 0, 1, T.GradientTransparency, pct, function(v)
+    T.GradientTransparency = v
     applyBackdrop()
     saveSoon()
 end)
-local grad2 = createColorPicker(themeScroll, "Gradient color 2", T.GradientColor2, function(hex)
-    T.GradientColor2 = hex
-    applyBackdrop()
-    saveSoon()
-end)
-local gradRot = createSliderRow(themeScroll, "Gradient rotation", 0, 360, T.GradientRotation, deg, function(v)
+themeUI.GradientRotation = createSliderRow(themeUI.Scroll, "Gradient rotation", 0, 360, T.GradientRotation, deg, function(v)
     T.GradientRotation = v
     applyBackdrop()
     saveSoon()
 end)
 
-header(themeScroll, "BACKGROUND IMAGE")
-local imgToggle = createToggleRow(themeScroll, "Enable background image", T.Image, function(v)
+header(themeUI.Scroll, "GRADIENT COLOR STOPS")
+themeUI.GradientStopsHolder = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    LayoutOrder = nextOrder(themeUI.Scroll),
+}, themeUI.Scroll)
+make("UIListLayout", {
+    Padding = UDim.new(0, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, themeUI.GradientStopsHolder)
+
+themeUI.SyncLegacyGradientColors = function()
+    T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
+    T.GradientColor1 = T.GradientStops[1].Color
+    T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
+end
+
+themeUI.RefreshGradientStopRows = function()
+    for _, child in ipairs(themeUI.GradientStopsHolder:GetChildren()) do
+        if child:IsA("Frame") then child:Destroy() end
+    end
+
+    for index, stop in ipairs(T.GradientStops) do
+        local stopIndex = index
+        local stopData = stop
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 36),
+            BackgroundTransparency = 0,
+            BorderSizePixel = 0,
+            LayoutOrder = stopIndex,
+        }, themeUI.GradientStopsHolder)
+        corner(row, 6)
+        themed(row, { bg = "Element" })
+
+        local stopTitle = (stopIndex == 1 or stopIndex == #T.GradientStops)
+            and ("End " .. tostring(stopIndex)) or ("Stop " .. tostring(stopIndex))
+        local stopLabel = label(stopTitle, row,
+            UDim2.new(0, 48, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
+        stopLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+        local colorBox = make("TextBox", {
+            Size = UDim2.new(0, 82, 0, 26),
+            Position = UDim2.new(0, 58, 0, 5),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            Text = stopData.Color,
+            ClearTextOnFocus = false,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            BorderSizePixel = 0,
+        }, row)
+        corner(colorBox, 5)
+        themed(colorBox, { bg = "Background", text = "Text" })
+
+        local positionBox = make("TextBox", {
+            Size = UDim2.new(0, 58, 0, 26),
+            Position = UDim2.new(0, 146, 0, 5),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            Text = string.format("%.2f", stopData.Position),
+            ClearTextOnFocus = false,
+            TextEditable = stopIndex > 1 and stopIndex < #T.GradientStops,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            BorderSizePixel = 0,
+        }, row)
+        corner(positionBox, 5)
+        themed(positionBox, { bg = "Background", text = "Text" })
+
+        local deleteStop = button("Delete", "Red", row,
+            UDim2.new(0, 58, 0, 26), UDim2.new(1, -66, 0, 5))
+        deleteStop.TextSize = 10
+
+        colorBox.FocusLost:Connect(function()
+            local color = fromHex(colorBox.Text)
+            if not color then
+                colorBox.Text = stopData.Color
+                notify("Enter a valid 6-digit hex color.")
+                return
+            end
+            stopData.Color = toHex(color)
+            themeUI.SyncLegacyGradientColors()
+            applyBackdrop()
+            saveSoon()
+            themeUI.RefreshGradientStopRows()
+        end)
+
+        positionBox.FocusLost:Connect(function()
+            local position = tonumber(positionBox.Text)
+            if not position then
+                positionBox.Text = string.format("%.2f", stopData.Position)
+                notify("Gradient position must be a number from 0 to 1.")
+                return
+            end
+            position = math.clamp(position, 0, 1)
+            for otherIndex, otherStop in ipairs(T.GradientStops) do
+                if otherIndex ~= stopIndex and math.abs(otherStop.Position - position) < 0.001 then
+                    positionBox.Text = string.format("%.2f", stopData.Position)
+                    notify("Each gradient stop needs a unique position.")
+                    return
+                end
+            end
+            stopData.Position = position
+            themeUI.SyncLegacyGradientColors()
+            applyBackdrop()
+            saveSoon()
+            themeUI.RefreshGradientStopRows()
+        end)
+
+        deleteStop.MouseButton1Click:Connect(function()
+            if #T.GradientStops <= 2 then
+                notify("A gradient needs at least two color stops.")
+                return
+            end
+            table.remove(T.GradientStops, stopIndex)
+            themeUI.SyncLegacyGradientColors()
+            applyBackdrop()
+            saveSoon()
+            themeUI.RefreshGradientStopRows()
+        end)
+    end
+end
+
+local addGradientStopRow = newRow(themeUI.Scroll, 36)
+label("Add another gradient color", addGradientStopRow,
+    UDim2.new(1, -120, 1, 0), UDim2.new(0, 10, 0, 0), 11)
+local addGradientStopButton = button("+ Add", "Accent", addGradientStopRow,
+    UDim2.new(0, 86, 0, 26), UDim2.new(1, -96, 0, 5))
+addGradientStopButton.MouseButton1Click:Connect(function()
+    themeUI.SyncLegacyGradientColors()
+    if #T.GradientStops >= GradientUtils.MaxStops then
+        notify("You can use up to " .. tostring(GradientUtils.MaxStops) .. " gradient stops.")
+        return
+    end
+
+    local bestIndex, largestGap = 1, -1
+    for i = 1, #T.GradientStops - 1 do
+        local gap = T.GradientStops[i + 1].Position - T.GradientStops[i].Position
+        if gap > largestGap then
+            largestGap = gap
+            bestIndex = i
+        end
+    end
+    if largestGap <= 0.001 then
+        notify("There is no room for another gradient stop.")
+        return
+    end
+
+    local left = T.GradientStops[bestIndex]
+    local right = T.GradientStops[bestIndex + 1]
+    local leftColor = fromHex(left.Color) or Color3.new(1, 1, 1)
+    local rightColor = fromHex(right.Color) or Color3.new(1, 1, 1)
+    table.insert(T.GradientStops, {
+        Color = toHex(leftColor:Lerp(rightColor, 0.5)),
+        Position = (left.Position + right.Position) / 2,
+    })
+    themeUI.SyncLegacyGradientColors()
+    applyBackdrop()
+    saveSoon()
+    themeUI.RefreshGradientStopRows()
+end)
+themeUI.RefreshGradientStopRows()
+
+header(themeUI.Scroll, "BACKGROUND IMAGE")
+themeUI.ImageToggle = createToggleRow(themeUI.Scroll, "Enable background image", T.Image, function(v)
     T.Image = v
     if v and bgImage.Image == "" then
         task.spawn(function() loadImage(false) end)
@@ -2656,8 +3058,8 @@ local imgToggle = createToggleRow(themeScroll, "Enable background image", T.Imag
     saveSoon()
 end)
 
-local srcRow = newRow(themeScroll, 36)
-local srcBox = make("TextBox", {
+themeUI.SourceRow = newRow(themeUI.Scroll, 36)
+themeUI.ImageSourceBox = make("TextBox", {
     Size = UDim2.new(1, -100, 0, 26),
     Position = UDim2.new(0, 8, 0, 5),
     Font = Enum.Font.Gotham,
@@ -2668,21 +3070,21 @@ local srcBox = make("TextBox", {
     TextXAlignment = Enum.TextXAlignment.Left,
     TextTruncate = Enum.TextTruncate.AtEnd,
     BorderSizePixel = 0,
-}, srcRow)
-corner(srcBox, 6)
-make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, srcBox)
-themed(srcBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+}, themeUI.SourceRow)
+corner(themeUI.ImageSourceBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, themeUI.ImageSourceBox)
+themed(themeUI.ImageSourceBox, { bg = "Background", text = "Text", placeholder = "SubText" })
 
-local applyImgBtn = button("Apply", "Accent", srcRow, UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
-applyImgBtn.MouseButton1Click:Connect(function()
-    T.ImageSource = trim(srcBox.Text)
+themeUI.ApplyImageButton = button("Apply", "Accent", themeUI.SourceRow, UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+themeUI.ApplyImageButton.MouseButton1Click:Connect(function()
+    T.ImageSource = trim(themeUI.ImageSourceBox.Text)
     saveSoon()
     task.spawn(function()
         if loadImage(true) then
             notify("Background image applied")
             if not T.Image then
                 T.Image = true
-                imgToggle.Set(true)
+                themeUI.ImageToggle.Set(true)
                 applyBackdrop()
                 saveSoon()
             end
@@ -2690,60 +3092,63 @@ applyImgBtn.MouseButton1Click:Connect(function()
     end)
 end)
 
-local imgTrans = createSliderRow(themeScroll, "Image transparency", 0, 1, T.ImageTransparency, pct, function(v)
+themeUI.ImageTransparency = createSliderRow(themeUI.Scroll, "Image transparency", 0, 1, T.ImageTransparency, pct, function(v)
     T.ImageTransparency = v
     applyBackdrop()
     saveSoon()
 end)
-local imgColor = createColorPicker(themeScroll, "Image color (white = original)", T.ImageColor, function(hex)
+themeUI.ImageColor = createColorPicker(themeUI.Scroll, "Image color (white = original)", T.ImageColor, function(hex)
     T.ImageColor = hex
     applyBackdrop()
     saveSoon()
 end)
-local imgW = createSliderRow(themeScroll, "Image size X (width)", 0.1, 2, T.ImageSizeX, pct, function(v)
+themeUI.ImageWidth = createSliderRow(themeUI.Scroll, "Image size X (width)", 0.1, 2, T.ImageSizeX, pct, function(v)
     T.ImageSizeX = v
     applyBackdrop()
     saveSoon()
 end)
-local imgH = createSliderRow(themeScroll, "Image size Y (height)", 0.1, 2, T.ImageSizeY, pct, function(v)
+themeUI.ImageHeight = createSliderRow(themeUI.Scroll, "Image size Y (height)", 0.1, 2, T.ImageSizeY, pct, function(v)
     T.ImageSizeY = v
     applyBackdrop()
     saveSoon()
 end)
-local imgPosX = createSliderRow(themeScroll, "Image position X", 0, 1, T.ImagePosX, pct, function(v)
+themeUI.ImagePosX = createSliderRow(themeUI.Scroll, "Image position X", 0, 1, T.ImagePosX, pct, function(v)
     T.ImagePosX = v
     applyBackdrop()
     saveSoon()
 end)
-local imgPosY = createSliderRow(themeScroll, "Image position Y", 0, 1, T.ImagePosY, pct, function(v)
+themeUI.ImagePosY = createSliderRow(themeUI.Scroll, "Image position Y", 0, 1, T.ImagePosY, pct, function(v)
     T.ImagePosY = v
     applyBackdrop()
     saveSoon()
 end)
 
-header(themeScroll, "RESET")
+header(themeUI.Scroll, "RESET")
 do
-    local row = newRow(themeScroll, 36)
+    local row = newRow(themeUI.Scroll, 36)
     label("Reset theme to default", row, UDim2.new(1, -120, 1, 0), UDim2.new(0, 10, 0, 0))
     local resetBtn = button("Reset", "Red", row, UDim2.new(0, 90, 0, 26), UDim2.new(1, -100, 0, 5))
     resetBtn.MouseButton1Click:Connect(function()
         confirm("Reset all theme settings to default?", function()
             for k, val in pairs(DEFAULT_SETTINGS.Theme) do T[k] = val end
             bgImage.Image = ""
-            mainPicker.Set(T.Color)
-            transSlider.Set(T.Transparency)
-            gradToggle.Set(T.Gradient)
-            grad1.Set(T.GradientColor1)
-            grad2.Set(T.GradientColor2)
-            gradRot.Set(T.GradientRotation)
-            imgToggle.Set(T.Image)
-            srcBox.Text = T.ImageSource
-            imgTrans.Set(T.ImageTransparency)
-            imgColor.Set(T.ImageColor)
-            imgW.Set(T.ImageSizeX)
-            imgH.Set(T.ImageSizeY)
-            imgPosX.Set(T.ImagePosX)
-            imgPosY.Set(T.ImagePosY)
+            themeUI.MainPicker.Set(T.Color)
+            themeUI.TransSlider.Set(T.Transparency)
+            T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
+            T.GradientColor1 = T.GradientStops[1].Color
+            T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
+            themeUI.GradientToggle.Set(T.Gradient)
+            themeUI.GradientTransparency.Set(T.GradientTransparency)
+            themeUI.GradientRotation.Set(T.GradientRotation)
+            themeUI.RefreshGradientStopRows()
+            themeUI.ImageToggle.Set(T.Image)
+            themeUI.ImageSourceBox.Text = T.ImageSource
+            themeUI.ImageTransparency.Set(T.ImageTransparency)
+            themeUI.ImageColor.Set(T.ImageColor)
+            themeUI.ImageWidth.Set(T.ImageSizeX)
+            themeUI.ImageHeight.Set(T.ImageSizeY)
+            themeUI.ImagePosX.Set(T.ImagePosX)
+            themeUI.ImagePosY.Set(T.ImagePosY)
             applyTheme()
             saveSoon()
             notify("Theme reset")
@@ -2751,9 +3156,9 @@ do
     end)
 end
 
-header(themeScroll, "SAVED THEMES")
-local presetNameRow = newRow(themeScroll, 36)
-local presetNameBox = make("TextBox", {
+header(themeUI.Scroll, "SAVED THEMES")
+themeUI.PresetNameRow = newRow(themeUI.Scroll, 36)
+themeUI.PresetNameBox = make("TextBox", {
     Size = UDim2.new(1, -96, 0, 26),
     Position = UDim2.new(0, 8, 0, 5),
     Font = Enum.Font.Gotham,
@@ -2763,25 +3168,25 @@ local presetNameBox = make("TextBox", {
     ClearTextOnFocus = false,
     TextXAlignment = Enum.TextXAlignment.Left,
     BorderSizePixel = 0,
-}, presetNameRow)
-corner(presetNameBox, 6)
-make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, presetNameBox)
-themed(presetNameBox, { bg = "Background", text = "Text", placeholder = "SubText" })
-local savePresetButton = button("Save", "Green", presetNameRow,
+}, themeUI.PresetNameRow)
+corner(themeUI.PresetNameBox, 6)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, themeUI.PresetNameBox)
+themed(themeUI.PresetNameBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+themeUI.SavePresetButton = button("Save", "Green", themeUI.PresetNameRow,
     UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
 
-local presetHolder = make("Frame", {
+themeUI.PresetHolder = make("Frame", {
     Size = UDim2.new(1, 0, 0, 0),
     AutomaticSize = Enum.AutomaticSize.Y,
     BackgroundTransparency = 1,
-    LayoutOrder = nextOrder(themeScroll),
-}, themeScroll)
+    LayoutOrder = nextOrder(themeUI.Scroll),
+}, themeUI.Scroll)
 make("UIListLayout", {
     Padding = UDim.new(0, 5),
     SortOrder = Enum.SortOrder.LayoutOrder,
-}, presetHolder)
+}, themeUI.PresetHolder)
 
-local function applyThemeValues(source)
+themeUI.ApplyValues = function(source)
     for key, defaultValue in pairs(DEFAULT_SETTINGS.Theme) do
         if type(source[key]) == type(defaultValue) then
             T[key] = source[key]
@@ -2791,26 +3196,36 @@ local function applyThemeValues(source)
     end
 
     T.Transparency = math.clamp(T.Transparency, 0, 0.9)
+    T.GradientTransparency = math.clamp(tonumber(T.GradientTransparency) or 0, 0, 1)
+    if type(source.GradientStops) ~= "table" then
+        T.GradientStops = {
+            { Color = T.GradientColor1, Position = 0 },
+            { Color = T.GradientColor2, Position = 1 },
+        }
+    end
+    T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
+    T.GradientColor1 = T.GradientStops[1].Color
+    T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
     T.ImageTransparency = math.clamp(T.ImageTransparency, 0, 1)
     T.ImageSizeX = math.clamp(T.ImageSizeX, 0.1, 2)
     T.ImageSizeY = math.clamp(T.ImageSizeY, 0.1, 2)
     T.ImagePosX = math.clamp(T.ImagePosX, 0, 1)
     T.ImagePosY = math.clamp(T.ImagePosY, 0, 1)
 
-    mainPicker.Set(T.Color)
-    transSlider.Set(T.Transparency)
-    gradToggle.Set(T.Gradient)
-    grad1.Set(T.GradientColor1)
-    grad2.Set(T.GradientColor2)
-    gradRot.Set(T.GradientRotation)
-    imgToggle.Set(T.Image)
-    srcBox.Text = T.ImageSource
-    imgTrans.Set(T.ImageTransparency)
-    imgColor.Set(T.ImageColor)
-    imgW.Set(T.ImageSizeX)
-    imgH.Set(T.ImageSizeY)
-    imgPosX.Set(T.ImagePosX)
-    imgPosY.Set(T.ImagePosY)
+    themeUI.MainPicker.Set(T.Color)
+    themeUI.TransSlider.Set(T.Transparency)
+    themeUI.GradientToggle.Set(T.Gradient)
+    themeUI.GradientTransparency.Set(T.GradientTransparency)
+    themeUI.GradientRotation.Set(T.GradientRotation)
+    themeUI.RefreshGradientStopRows()
+    themeUI.ImageToggle.Set(T.Image)
+    themeUI.ImageSourceBox.Text = T.ImageSource
+    themeUI.ImageTransparency.Set(T.ImageTransparency)
+    themeUI.ImageColor.Set(T.ImageColor)
+    themeUI.ImageWidth.Set(T.ImageSizeX)
+    themeUI.ImageHeight.Set(T.ImageSizeY)
+    themeUI.ImagePosX.Set(T.ImagePosX)
+    themeUI.ImagePosY.Set(T.ImagePosY)
 
     if T.Image then
         loadImage(false)
@@ -2821,9 +3236,70 @@ local function applyThemeValues(source)
     saveSoon()
 end
 
-local refreshThemePresets
-refreshThemePresets = function()
-    for _, child in ipairs(presetHolder:GetChildren()) do
+header(themeUI.Scroll, "SHARE THEME AS TEXT")
+themeUI.ShareTextRow = newRow(themeUI.Scroll, 92)
+themeUI.ShareTextBox = make("TextBox", {
+    Size = UDim2.new(1, -16, 1, -10),
+    Position = UDim2.new(0, 8, 0, 5),
+    Font = Enum.Font.Code,
+    TextSize = 11,
+    Text = "",
+    PlaceholderText = "Copy a theme here, or paste shared theme JSON here...",
+    ClearTextOnFocus = false,
+    MultiLine = true,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    BorderSizePixel = 0,
+}, themeUI.ShareTextRow)
+corner(themeUI.ShareTextBox, 6)
+make("UIPadding", {
+    PaddingLeft = UDim.new(0, 7), PaddingRight = UDim.new(0, 7),
+    PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5),
+}, themeUI.ShareTextBox)
+themed(themeUI.ShareTextBox, { bg = "Background", text = "Text", placeholder = "SubText" })
+
+themeUI.ShareButtonsRow = newRow(themeUI.Scroll, 36)
+themeUI.CopyThemeTextButton = button("Copy Current", "Blue", themeUI.ShareButtonsRow,
+    UDim2.new(0, 112, 0, 26), UDim2.new(0, 8, 0, 5))
+themeUI.LoadThemeTextButton = button("Load Pasted", "Green", themeUI.ShareButtonsRow,
+    UDim2.new(0, 112, 0, 26), UDim2.new(1, -120, 0, 5))
+
+themeUI.CopyThemeTextButton.MouseButton1Click:Connect(function()
+    local payload = {
+        Format = "PainterHubTheme",
+        Version = 1,
+        Theme = deepCopy(T),
+    }
+    local encoded = HttpService:JSONEncode(payload)
+    themeUI.ShareTextBox.Text = encoded
+    local copied = copyToClipboard(encoded)
+    if not copied then
+        notify("Theme text is ready in the box. Select it to copy.", 4)
+    end
+end)
+
+themeUI.LoadThemeTextButton.MouseButton1Click:Connect(function()
+    local ok, decoded = pcall(function()
+        return HttpService:JSONDecode(themeUI.ShareTextBox.Text)
+    end)
+    if not ok or type(decoded) ~= "table" then
+        notify("Invalid theme text. Paste a Painter Hub theme JSON first.", 4)
+        return
+    end
+    local importedTheme = decoded.Theme or decoded
+    if type(importedTheme) ~= "table" then
+        notify("The pasted text doesn't contain a theme.", 4)
+        return
+    end
+    confirm("Load this shared theme? Your current theme settings will be replaced.", function()
+        themeUI.ApplyValues(importedTheme)
+        notify("Shared theme loaded successfully")
+    end)
+end)
+
+themeUI.RefreshPresets = function()
+    for _, child in ipairs(themeUI.PresetHolder:GetChildren()) do
         if child:IsA("Frame") then child:Destroy() end
     end
 
@@ -2836,7 +3312,7 @@ refreshThemePresets = function()
             Size = UDim2.new(1, 0, 0, 26),
             BackgroundTransparency = 1,
             LayoutOrder = 1,
-        }, presetHolder)
+        }, themeUI.PresetHolder)
         label("No saved themes yet.", empty, UDim2.new(1, 0, 1, 0), UDim2.new(0, 2, 0, 0), 12, "SubText")
         return
     end
@@ -2847,35 +3323,45 @@ refreshThemePresets = function()
             BackgroundTransparency = 0,
             BorderSizePixel = 0,
             LayoutOrder = index,
-        }, presetHolder)
+        }, themeUI.PresetHolder)
         corner(row, 6)
         themed(row, { bg = "Element" })
-        local nameLabel = label(name, row, UDim2.new(1, -150, 1, 0), UDim2.new(0, 10, 0, 0), 12)
+        local nameLabel = label(name, row, UDim2.new(1, -174, 1, 0), UDim2.new(0, 10, 0, 0), 12)
         nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
         local loadButton = button("Load", "Accent", row,
-            UDim2.new(0, 58, 0, 26), UDim2.new(1, -124, 0, 5))
+            UDim2.new(0, 48, 0, 26), UDim2.new(1, -164, 0, 5))
+        local updateButton = button("Update", "Blue", row,
+            UDim2.new(0, 54, 0, 26), UDim2.new(1, -110, 0, 5))
         local deleteButton = button("Delete", "Red", row,
-            UDim2.new(0, 58, 0, 26), UDim2.new(1, -62, 0, 5))
+            UDim2.new(0, 54, 0, 26), UDim2.new(1, -56, 0, 5))
         loadButton.MouseButton1Click:Connect(function()
             local preset = settings.ThemePresets[name]
             if type(preset) == "table" then
-                applyThemeValues(preset)
+                themeUI.ApplyValues(preset)
                 notify('Loaded theme "' .. name .. '"')
             end
+        end)
+        updateButton.MouseButton1Click:Connect(function()
+            confirm('Are you sure you want to update ' .. name .. ' theme? This will reset your previous saved theme.', function()
+                settings.ThemePresets[name] = deepCopy(T)
+                saveSoon()
+                notify('Updated theme "' .. name .. '"')
+                themeUI.RefreshPresets()
+            end)
         end)
         deleteButton.MouseButton1Click:Connect(function()
             confirm('Delete saved theme "' .. name .. '"?', function()
                 settings.ThemePresets[name] = nil
                 saveSoon()
-                refreshThemePresets()
+                themeUI.RefreshPresets()
                 notify('Deleted theme "' .. name .. '"')
             end)
         end)
     end
 end
 
-savePresetButton.MouseButton1Click:Connect(function()
-    local name = sanitizeName(presetNameBox.Text)
+themeUI.SavePresetButton.MouseButton1Click:Connect(function()
+    local name = sanitizeName(themeUI.PresetNameBox.Text)
     if name == "" then
         notify("Enter a name for this theme first.")
         return
@@ -2884,18 +3370,19 @@ savePresetButton.MouseButton1Click:Connect(function()
     local function savePreset()
         settings.ThemePresets[name] = deepCopy(T)
         saveSoon()
-        refreshThemePresets()
-        presetNameBox.Text = ""
+        themeUI.RefreshPresets()
+        themeUI.PresetNameBox.Text = ""
         notify('Saved theme "' .. name .. '"')
     end
 
     if settings.ThemePresets[name] then
-        confirm('A theme named "' .. name .. '" already exists. Overwrite it?', savePreset)
+        confirm('Are you sure you want to update ' .. name .. ' theme? This will reset your previous saved theme.', savePreset)
     else
         savePreset()
     end
 end)
-refreshThemePresets()
+themeUI.RefreshPresets()
+end
 
 local settingsScroll = makeScrollPage(settingsPage)
 
@@ -3049,7 +3536,7 @@ env.PainterHubCustom = { Unload = unload }
 applyTheme()
 refreshScripts()
 updateSaveTarget()
-refreshThemePresets()
+themeUI.RefreshPresets()
 if not pages[settings.StartupTab] then
     settings.StartupTab = "Scripts"
 end
