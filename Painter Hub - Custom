@@ -1,5 +1,7 @@
 --[[
-    Painter Hub - Custom
+    Painter Hub
+    A custom script loader.
+
     Made by: qqartix
 ]]
 
@@ -109,7 +111,6 @@ local DEFAULT_SETTINGS = {
         Gradient = false,
         GradientColor1 = "FF3B4A",
         GradientColor2 = "8B3DFF",
-        GradientTransparency = 0,
         GradientStops = {
             { Color = "FF3B4A", Position = 0 },
             { Color = "8B3DFF", Position = 1 },
@@ -323,6 +324,26 @@ local function fromHex(s)
     return nil
 end
 
+local function parseColorInput(value)
+    local hex = fromHex(value)
+    if hex then return hex end
+
+    local source = trim(value):lower()
+    local r, g, b = source:match("^rgb%s*%(%s*([%d%.]+)%s*,%s*([%d%.]+)%s*,%s*([%d%.]+)%s*%)$")
+    if not r then
+        r, g, b = source:match("^([%d%.]+)%s*,%s*([%d%.]+)%s*,%s*([%d%.]+)$")
+    end
+    r, g, b = tonumber(r), tonumber(g), tonumber(b)
+    if r and g and b then
+        return Color3.fromRGB(
+            math.floor(math.clamp(r, 0, 255) + 0.5),
+            math.floor(math.clamp(g, 0, 255) + 0.5),
+            math.floor(math.clamp(b, 0, 255) + 0.5)
+        )
+    end
+    return nil
+end
+
 local GradientUtils = { MaxStops = 8 }
 
 GradientUtils.Normalize = function(stops, fallback1, fallback2)
@@ -413,7 +434,6 @@ GradientUtils.Normalize = function(stops, fallback1, fallback2)
     return final
 end
 
-T.GradientTransparency = math.clamp(tonumber(T.GradientTransparency) or 0, 0, 1)
 T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
 T.GradientColor1 = T.GradientStops[1].Color
 T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
@@ -495,7 +515,6 @@ local function applyEntry(inst, e)
             inst.BackgroundColor3 = Color3.new(1, 1, 1)
             e.grad.Enabled = true
             e.grad.Color = GradientUtils.BuildColorSequence()
-            e.grad.Transparency = NumberSequence.new(T.GradientTransparency)
             e.grad.Rotation = T.GradientRotation
         else
             e.grad.Enabled = false
@@ -516,7 +535,6 @@ local function applyBackdrop()
         bgFrame.BackgroundColor3 = Color3.new(1, 1, 1)
         bgGradient.Enabled = true
         bgGradient.Color = GradientUtils.BuildColorSequence()
-        bgGradient.Transparency = NumberSequence.new(T.GradientTransparency)
         bgGradient.Rotation = T.GradientRotation
     else
         bgGradient.Enabled = false
@@ -1585,7 +1603,7 @@ local function createColorPicker(scroll, titleText, initialHex, onChange)
     vs = createSlider(row, UDim2.new(0, 46, 0, 86), UDim2.new(1, -58, 0, 10), 0, 1, v, function(x) v = x; changed() end)
 
     hexBox.FocusLost:Connect(function()
-        local c = fromHex(hexBox.Text)
+        local c = parseColorInput(hexBox.Text)
         if c then
             h, s, v = c:ToHSV()
             hs.Set(h); ss.Set(s); vs.Set(v)
@@ -1599,7 +1617,7 @@ local function createColorPicker(scroll, titleText, initialHex, onChange)
 
     local api = {}
     function api.Set(hex)
-        local c = fromHex(hex)
+        local c = parseColorInput(hex)
         if c then
             h, s, v = c:ToHSV()
             hs.Set(h); ss.Set(s); vs.Set(v)
@@ -1937,7 +1955,7 @@ local function setFPSUnlocker(enabled, silent)
             end
         end)
     else
-        fpsRuntime.Token += 1 
+        fpsRuntime.Token += 1
         local originalCap = fpsRuntime.OriginalCap
         fpsRuntime.Active = false
         fpsRuntime.ExpectedCap = nil
@@ -2834,6 +2852,7 @@ header(themeUI.Scroll, "COLORS")
 themeUI.MainPicker = createColorPicker(themeUI.Scroll, "Main color (everything else follows)", T.Color, function(hex)
     T.Color = hex
     applyTheme()
+    if themeUI.UpdateGradientMarkerStyles then themeUI.UpdateGradientMarkerStyles() end
     saveSoon()
 end)
 
@@ -2849,19 +2868,40 @@ themeUI.GradientToggle = createToggleRow(themeUI.Scroll, "Enable gradient", T.Gr
     applyBackdrop()
     saveSoon()
 end)
-themeUI.GradientTransparency = createSliderRow(themeUI.Scroll, "Gradient transparency", 0, 1, T.GradientTransparency, pct, function(v)
-    T.GradientTransparency = v
-    applyBackdrop()
-    saveSoon()
-end)
 themeUI.GradientRotation = createSliderRow(themeUI.Scroll, "Gradient rotation", 0, 360, T.GradientRotation, deg, function(v)
     T.GradientRotation = v
     applyBackdrop()
+    if themeUI.GradientPreviewGradient then
+        themeUI.GradientPreviewGradient.Rotation = v
+    end
     saveSoon()
 end)
 
-header(themeUI.Scroll, "GRADIENT COLOR STOPS")
-themeUI.GradientStopsHolder = make("Frame", {
+header(themeUI.Scroll, "GRADIENT EDITOR")
+
+themeUI.GradientPreviewRow = newRow(themeUI.Scroll, 64)
+themeUI.GradientPreviewBar = make("Frame", {
+    Name = "GradientPreview",
+    Position = UDim2.new(0, 10, 0, 17),
+    Size = UDim2.new(1, -20, 0, 28),
+    BackgroundColor3 = Color3.new(1, 1, 1),
+    BorderSizePixel = 0,
+    Active = true,
+    ClipsDescendants = false,
+}, themeUI.GradientPreviewRow)
+corner(themeUI.GradientPreviewBar, 6)
+themeUI.GradientPreviewStroke = make("UIStroke", {
+    Color = theme.Background,
+    Thickness = 1,
+    Transparency = 0.15,
+}, themeUI.GradientPreviewBar)
+themeUI.GradientPreviewGradient = make("UIGradient", {
+    Color = GradientUtils.BuildColorSequence(),
+    Rotation = T.GradientRotation,
+    Enabled = true,
+}, themeUI.GradientPreviewBar)
+
+themeUI.GradientEditorHolder = make("Frame", {
     Size = UDim2.new(1, 0, 0, 0),
     AutomaticSize = Enum.AutomaticSize.Y,
     BackgroundTransparency = 1,
@@ -2870,123 +2910,261 @@ themeUI.GradientStopsHolder = make("Frame", {
 make("UIListLayout", {
     Padding = UDim.new(0, 5),
     SortOrder = Enum.SortOrder.LayoutOrder,
-}, themeUI.GradientStopsHolder)
+}, themeUI.GradientEditorHolder)
+
+themeUI.SelectedGradientStop = 1
+themeUI.GradientMarkers = {}
+local gradientDragState = nil
+themeUI.GradientRGBBoxes = nil
 
 themeUI.SyncLegacyGradientColors = function()
     T.GradientStops = GradientUtils.Normalize(T.GradientStops, T.GradientColor1, T.GradientColor2)
     T.GradientColor1 = T.GradientStops[1].Color
     T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
+    themeUI.SelectedGradientStop = math.clamp(themeUI.SelectedGradientStop or 1, 1, #T.GradientStops)
 end
 
-themeUI.RefreshGradientStopRows = function()
-    for _, child in ipairs(themeUI.GradientStopsHolder:GetChildren()) do
-        if child:IsA("Frame") then child:Destroy() end
+themeUI.UpdateGradientMarkerStyles = function()
+    if themeUI.GradientPreviewStroke then
+        themeUI.GradientPreviewStroke.Color = theme.Background
     end
+    for index, markerInfo in ipairs(themeUI.GradientMarkers) do
+        local stop = T.GradientStops[index]
+        if stop and markerInfo.Button.Parent then
+            markerInfo.Button.Position = UDim2.new(stop.Position, 0, 0.5, 0)
+            markerInfo.Button.BackgroundColor3 = fromHex(stop.Color) or Color3.new(1, 1, 1)
+            markerInfo.Stroke.Color = (index == themeUI.SelectedGradientStop) and theme.Accent or Color3.fromRGB(35, 35, 42)
+            markerInfo.Stroke.Thickness = (index == themeUI.SelectedGradientStop) and 3 or 1.5
+        end
+    end
+end
 
-    for index, stop in ipairs(T.GradientStops) do
-        local stopIndex = index
-        local stopData = stop
-        local row = make("Frame", {
-            Size = UDim2.new(1, 0, 0, 36),
-            BackgroundTransparency = 0,
-            BorderSizePixel = 0,
-            LayoutOrder = stopIndex,
-        }, themeUI.GradientStopsHolder)
-        corner(row, 6)
-        themed(row, { bg = "Element" })
-
-        local stopTitle = (stopIndex == 1 or stopIndex == #T.GradientStops)
-            and ("End " .. tostring(stopIndex)) or ("Stop " .. tostring(stopIndex))
-        local stopLabel = label(stopTitle, row,
-            UDim2.new(0, 48, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
-        stopLabel.TextTruncate = Enum.TextTruncate.AtEnd
-
-        local colorBox = make("TextBox", {
-            Size = UDim2.new(0, 82, 0, 26),
-            Position = UDim2.new(0, 58, 0, 5),
-            Font = Enum.Font.Gotham,
-            TextSize = 11,
-            Text = stopData.Color,
-            ClearTextOnFocus = false,
-            TextXAlignment = Enum.TextXAlignment.Center,
-            BorderSizePixel = 0,
-        }, row)
-        corner(colorBox, 5)
-        themed(colorBox, { bg = "Background", text = "Text" })
-
-        local positionBox = make("TextBox", {
-            Size = UDim2.new(0, 58, 0, 26),
-            Position = UDim2.new(0, 146, 0, 5),
-            Font = Enum.Font.Gotham,
-            TextSize = 11,
-            Text = string.format("%.2f", stopData.Position),
-            ClearTextOnFocus = false,
-            TextEditable = stopIndex > 1 and stopIndex < #T.GradientStops,
-            TextXAlignment = Enum.TextXAlignment.Center,
-            BorderSizePixel = 0,
-        }, row)
-        corner(positionBox, 5)
-        themed(positionBox, { bg = "Background", text = "Text" })
-
-        local deleteStop = button("Delete", "Red", row,
-            UDim2.new(0, 58, 0, 26), UDim2.new(1, -66, 0, 5))
-        deleteStop.TextSize = 10
-
-        colorBox.FocusLost:Connect(function()
-            local color = fromHex(colorBox.Text)
-            if not color then
-                colorBox.Text = stopData.Color
-                notify("Enter a valid 6-digit hex color.")
-                return
+themeUI.RefreshGradientPreview = function(rebuildMarkers)
+    themeUI.GradientPreviewGradient.Color = GradientUtils.BuildColorSequence()
+    themeUI.GradientPreviewGradient.Rotation = T.GradientRotation
+    if rebuildMarkers then
+        for _, markerInfo in ipairs(themeUI.GradientMarkers) do
+            if markerInfo.Button and markerInfo.Button.Parent then
+                markerInfo.Button:Destroy()
             end
-            stopData.Color = toHex(color)
-            themeUI.SyncLegacyGradientColors()
-            applyBackdrop()
-            saveSoon()
-            themeUI.RefreshGradientStopRows()
-        end)
+        end
+        table.clear(themeUI.GradientMarkers)
 
-        positionBox.FocusLost:Connect(function()
-            local position = tonumber(positionBox.Text)
-            if not position then
-                positionBox.Text = string.format("%.2f", stopData.Position)
-                notify("Gradient position must be a number from 0 to 1.")
-                return
-            end
-            position = math.clamp(position, 0, 1)
-            for otherIndex, otherStop in ipairs(T.GradientStops) do
-                if otherIndex ~= stopIndex and math.abs(otherStop.Position - position) < 0.001 then
-                    positionBox.Text = string.format("%.2f", stopData.Position)
-                    notify("Each gradient stop needs a unique position.")
+        for index, stop in ipairs(T.GradientStops) do
+            local marker = make("TextButton", {
+                Name = "GradientStop" .. tostring(index),
+                Text = "",
+                AutoButtonColor = false,
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.new(stop.Position, 0, 0.5, 0),
+                Size = UDim2.new(0, 22, 0, 22),
+                BackgroundColor3 = fromHex(stop.Color) or Color3.new(1, 1, 1),
+                BorderSizePixel = 0,
+                ZIndex = 5,
+                Active = true,
+            }, themeUI.GradientPreviewBar)
+            corner(marker, 9)
+            local stroke = make("UIStroke", {
+                Color = Color3.fromRGB(35, 35, 42),
+                Thickness = 1.5,
+            }, marker)
+            table.insert(themeUI.GradientMarkers, { Button = marker, Stroke = stroke })
+
+            marker.InputBegan:Connect(function(input)
+                if input.UserInputType ~= Enum.UserInputType.MouseButton1
+                    and input.UserInputType ~= Enum.UserInputType.Touch then
                     return
                 end
-            end
-            stopData.Position = position
-            themeUI.SyncLegacyGradientColors()
-            applyBackdrop()
-            saveSoon()
-            themeUI.RefreshGradientStopRows()
-        end)
+                themeUI.SelectedGradientStop = index
+                themeUI.UpdateGradientMarkerStyles()
+                themeUI.RefreshGradientEditor()
+                if index > 1 and index < #T.GradientStops then
+                    themeUI.Scroll.ScrollingEnabled = false
+                    gradientDragState = { Index = index, Pointer = input }
+                end
+            end)
+        end
+    end
+    themeUI.UpdateGradientMarkerStyles()
+end
 
-        deleteStop.MouseButton1Click:Connect(function()
-            if #T.GradientStops <= 2 then
-                notify("A gradient needs at least two color stops.")
-                return
-            end
-            table.remove(T.GradientStops, stopIndex)
+local function updateGradientStopAtX(index, x)
+    local stop = T.GradientStops[index]
+    local bar = themeUI.GradientPreviewBar
+    if not stop or not bar or bar.AbsoluteSize.X <= 0 or index <= 1 or index >= #T.GradientStops then
+        return
+    end
+
+    local lower = T.GradientStops[index - 1].Position + 0.002
+    local upper = T.GradientStops[index + 1].Position - 0.002
+    if upper <= lower then return end
+
+    local position = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, lower, upper)
+    stop.Position = position
+    themeUI.RefreshGradientPreview(false)
+    if themeUI.SelectedPositionSlider and themeUI.SelectedGradientStop == index then
+        themeUI.SelectedPositionSlider.Set(position)
+    end
+    applyBackdrop()
+end
+
+connect(UserInputService.InputChanged, function(input)
+    local drag = gradientDragState
+    if not drag then return end
+    local isTouchMove = drag.Pointer.UserInputType == Enum.UserInputType.Touch and input == drag.Pointer
+    local isMouseMove = drag.Pointer.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseMovement
+    if isTouchMove or isMouseMove then
+        updateGradientStopAtX(drag.Index, input.Position.X)
+    end
+end)
+connect(UserInputService.InputEnded, function(input)
+    local drag = gradientDragState
+    if not drag then return end
+    local isTouchEnd = drag.Pointer.UserInputType == Enum.UserInputType.Touch and input == drag.Pointer
+    local isMouseEnd = drag.Pointer.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseButton1
+    if isTouchEnd or isMouseEnd then
+        gradientDragState = nil
+        themeUI.Scroll.ScrollingEnabled = true
+        saveSoon()
+        themeUI.RefreshGradientEditor()
+    end
+end)
+
+themeUI.RefreshGradientEditor = function()
+    for _, child in ipairs(themeUI.GradientEditorHolder:GetChildren()) do
+        if child:IsA("Frame") then child:Destroy() end
+    end
+    orders[themeUI.GradientEditorHolder] = 0
+    themeUI.GradientRGBBoxes = nil
+    themeUI.SelectedPositionSlider = nil
+
+    local selectedIndex = math.clamp(themeUI.SelectedGradientStop or 1, 1, #T.GradientStops)
+    themeUI.SelectedGradientStop = selectedIndex
+    local selectedStop = T.GradientStops[selectedIndex]
+
+    themeUI.SelectedColorPicker = createColorPicker(themeUI.GradientEditorHolder, "Selected stop color", selectedStop.Color, function(hex)
+        local stop = T.GradientStops[selectedIndex]
+        if not stop then return end
+        stop.Color = hex
+        T.GradientColor1 = T.GradientStops[1].Color
+        T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
+        themeUI.RefreshGradientPreview(false)
+        if themeUI.GradientRGBBoxes then
+            local color = fromHex(hex) or Color3.new(1, 1, 1)
+            themeUI.GradientRGBBoxes.R.Text = tostring(math.floor(color.R * 255 + 0.5))
+            themeUI.GradientRGBBoxes.G.Text = tostring(math.floor(color.G * 255 + 0.5))
+            themeUI.GradientRGBBoxes.B.Text = tostring(math.floor(color.B * 255 + 0.5))
+        end
+        applyBackdrop()
+        saveSoon()
+    end)
+
+    local rgbRow = newRow(themeUI.GradientEditorHolder, 36)
+    label("RGB", rgbRow, UDim2.new(0, 32, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
+    local selectedColor = fromHex(selectedStop.Color) or Color3.new(1, 1, 1)
+    local rgbValues = {
+        R = math.floor(selectedColor.R * 255 + 0.5),
+        G = math.floor(selectedColor.G * 255 + 0.5),
+        B = math.floor(selectedColor.B * 255 + 0.5),
+    }
+    local function rgbBox(name, x)
+        local box = make("TextBox", {
+            Size = UDim2.new(0, 48, 0, 26),
+            Position = UDim2.new(0, x, 0, 5),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            Text = tostring(rgbValues[name]),
+            ClearTextOnFocus = false,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            BorderSizePixel = 0,
+        }, rgbRow)
+        corner(box, 5)
+        themed(box, { bg = "Background", text = "Text" })
+        return box
+    end
+    local redBox = rgbBox("R", 42)
+    local greenBox = rgbBox("G", 96)
+    local blueBox = rgbBox("B", 150)
+    themeUI.GradientRGBBoxes = { R = redBox, G = greenBox, B = blueBox }
+    local applyRGB = button("Apply RGB", "Blue", rgbRow,
+        UDim2.new(0, 76, 0, 26), UDim2.new(1, -84, 0, 5))
+    applyRGB.TextSize = 10
+    applyRGB.MouseButton1Click:Connect(function()
+        local r, g, b = tonumber(redBox.Text), tonumber(greenBox.Text), tonumber(blueBox.Text)
+        if not r or not g or not b then
+            notify("Enter numeric RGB values from 0 to 255.")
+            return
+        end
+        local hex = toHex(Color3.fromRGB(
+            math.floor(math.clamp(r, 0, 255) + 0.5),
+            math.floor(math.clamp(g, 0, 255) + 0.5),
+            math.floor(math.clamp(b, 0, 255) + 0.5)
+        ))
+        T.GradientStops[selectedIndex].Color = hex
+        themeUI.SelectedColorPicker.Set(hex)
+        themeUI.RefreshGradientPreview(false)
+        applyBackdrop()
+        saveSoon()
+    end)
+
+    if selectedIndex > 1 and selectedIndex < #T.GradientStops then
+        local minPosition = T.GradientStops[selectedIndex - 1].Position + 0.002
+        local maxPosition = T.GradientStops[selectedIndex + 1].Position - 0.002
+        if maxPosition > minPosition then
+            themeUI.SelectedPositionSlider = createSliderRow(
+                themeUI.GradientEditorHolder,
+                "Stop position",
+                minPosition,
+                maxPosition,
+                selectedStop.Position,
+                function(value) return string.format("%.3f", value) end,
+                function(value)
+                    local stop = T.GradientStops[selectedIndex]
+                    if not stop then return end
+                    stop.Position = value
+                    themeUI.RefreshGradientPreview(false)
+                    applyBackdrop()
+                    saveSoon()
+                end
+            )
+        end
+    else
+        local fixedRow = newRow(themeUI.GradientEditorHolder, 30)
+        label(selectedIndex == 1 and "Start stop is fixed at 0" or "End stop is fixed at 1",
+            fixedRow, UDim2.new(1, -16, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
+    end
+
+    if selectedIndex > 1 and selectedIndex < #T.GradientStops then
+        local actionRow = newRow(themeUI.GradientEditorHolder, 36)
+        label("Selected stop " .. tostring(selectedIndex), actionRow,
+            UDim2.new(1, -112, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
+        local deleteSelected = button("Delete stop", "Red", actionRow,
+            UDim2.new(0, 96, 0, 26), UDim2.new(1, -104, 0, 5))
+        deleteSelected.TextSize = 10
+        deleteSelected.MouseButton1Click:Connect(function()
+            if #T.GradientStops <= 2 then return end
+            table.remove(T.GradientStops, selectedIndex)
+            themeUI.SelectedGradientStop = math.max(1, selectedIndex - 1)
             themeUI.SyncLegacyGradientColors()
+            themeUI.RefreshGradientPreview(true)
+            themeUI.RefreshGradientEditor()
             applyBackdrop()
             saveSoon()
-            themeUI.RefreshGradientStopRows()
         end)
+    else
+        local endpointRow = newRow(themeUI.GradientEditorHolder, 30)
+        label("Endpoint stops cannot be deleted", endpointRow,
+            UDim2.new(1, -16, 1, 0), UDim2.new(0, 8, 0, 0), 11, "SubText")
     end
 end
 
 local addGradientStopRow = newRow(themeUI.Scroll, 36)
-label("Add another gradient color", addGradientStopRow,
+label("Add a color stop to the sequence", addGradientStopRow,
     UDim2.new(1, -120, 1, 0), UDim2.new(0, 10, 0, 0), 11)
-local addGradientStopButton = button("+ Add", "Accent", addGradientStopRow,
-    UDim2.new(0, 86, 0, 26), UDim2.new(1, -96, 0, 5))
+local addGradientStopButton = button("+ Add stop", "Accent", addGradientStopRow,
+    UDim2.new(0, 96, 0, 26), UDim2.new(1, -106, 0, 5))
 addGradientStopButton.MouseButton1Click:Connect(function()
     themeUI.SyncLegacyGradientColors()
     if #T.GradientStops >= GradientUtils.MaxStops then
@@ -3002,25 +3180,30 @@ addGradientStopButton.MouseButton1Click:Connect(function()
             bestIndex = i
         end
     end
-    if largestGap <= 0.001 then
+    if largestGap <= 0.004 then
         notify("There is no room for another gradient stop.")
         return
     end
 
     local left = T.GradientStops[bestIndex]
     local right = T.GradientStops[bestIndex + 1]
+    local amount = 0.5
     local leftColor = fromHex(left.Color) or Color3.new(1, 1, 1)
     local rightColor = fromHex(right.Color) or Color3.new(1, 1, 1)
-    table.insert(T.GradientStops, {
-        Color = toHex(leftColor:Lerp(rightColor, 0.5)),
+    table.insert(T.GradientStops, bestIndex + 1, {
+        Color = toHex(leftColor:Lerp(rightColor, amount)),
         Position = (left.Position + right.Position) / 2,
     })
+    themeUI.SelectedGradientStop = bestIndex + 1
     themeUI.SyncLegacyGradientColors()
+    themeUI.RefreshGradientPreview(true)
+    themeUI.RefreshGradientEditor()
     applyBackdrop()
     saveSoon()
-    themeUI.RefreshGradientStopRows()
 end)
-themeUI.RefreshGradientStopRows()
+
+themeUI.RefreshGradientPreview(true)
+themeUI.RefreshGradientEditor()
 
 header(themeUI.Scroll, "BACKGROUND IMAGE")
 themeUI.ImageToggle = createToggleRow(themeUI.Scroll, "Enable background image", T.Image, function(v)
@@ -3112,9 +3295,10 @@ do
             T.GradientColor1 = T.GradientStops[1].Color
             T.GradientColor2 = T.GradientStops[#T.GradientStops].Color
             themeUI.GradientToggle.Set(T.Gradient)
-            themeUI.GradientTransparency.Set(T.GradientTransparency)
             themeUI.GradientRotation.Set(T.GradientRotation)
-            themeUI.RefreshGradientStopRows()
+            themeUI.SelectedGradientStop = 1
+            themeUI.RefreshGradientPreview(true)
+            themeUI.RefreshGradientEditor()
             themeUI.ImageToggle.Set(T.Image)
             themeUI.ImageSourceBox.Text = T.ImageSource
             themeUI.ImageTransparency.Set(T.ImageTransparency)
@@ -3124,6 +3308,7 @@ do
             themeUI.ImagePosX.Set(T.ImagePosX)
             themeUI.ImagePosY.Set(T.ImagePosY)
             applyTheme()
+            themeUI.UpdateGradientMarkerStyles()
             saveSoon()
             notify("Theme reset")
         end)
@@ -3170,7 +3355,6 @@ themeUI.ApplyValues = function(source)
     end
 
     T.Transparency = math.clamp(T.Transparency, 0, 0.9)
-    T.GradientTransparency = math.clamp(tonumber(T.GradientTransparency) or 0, 0, 1)
     if type(source.GradientStops) ~= "table" then
         T.GradientStops = {
             { Color = T.GradientColor1, Position = 0 },
@@ -3189,9 +3373,10 @@ themeUI.ApplyValues = function(source)
     themeUI.MainPicker.Set(T.Color)
     themeUI.TransSlider.Set(T.Transparency)
     themeUI.GradientToggle.Set(T.Gradient)
-    themeUI.GradientTransparency.Set(T.GradientTransparency)
     themeUI.GradientRotation.Set(T.GradientRotation)
-    themeUI.RefreshGradientStopRows()
+    themeUI.SelectedGradientStop = 1
+    themeUI.RefreshGradientPreview(true)
+    themeUI.RefreshGradientEditor()
     themeUI.ImageToggle.Set(T.Image)
     themeUI.ImageSourceBox.Text = T.ImageSource
     themeUI.ImageTransparency.Set(T.ImageTransparency)
@@ -3207,6 +3392,7 @@ themeUI.ApplyValues = function(source)
         bgImage.Image = ""
     end
     applyTheme()
+    themeUI.UpdateGradientMarkerStyles()
     saveSoon()
 end
 
@@ -3293,21 +3479,21 @@ themeUI.RefreshPresets = function()
 
     for index, name in ipairs(names) do
         local row = make("Frame", {
-            Size = UDim2.new(1, 0, 0, 36),
+            Size = UDim2.new(1, 0, 0, 40),
             BackgroundTransparency = 0,
             BorderSizePixel = 0,
             LayoutOrder = index,
         }, themeUI.PresetHolder)
         corner(row, 6)
         themed(row, { bg = "Element" })
-        local nameLabel = label(name, row, UDim2.new(1, -174, 1, 0), UDim2.new(0, 10, 0, 0), 12)
+        local nameLabel = label(name, row, UDim2.new(1, -176, 1, 0), UDim2.new(0, 10, 0, 0), 12)
         nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
         local loadButton = button("Load", "Accent", row,
-            UDim2.new(0, 48, 0, 26), UDim2.new(1, -164, 0, 5))
+            UDim2.new(0, 48, 0, 26), UDim2.new(1, -166, 0, 7))
         local updateButton = button("Update", "Blue", row,
-            UDim2.new(0, 54, 0, 26), UDim2.new(1, -110, 0, 5))
+            UDim2.new(0, 50, 0, 26), UDim2.new(1, -113, 0, 7))
         local deleteButton = button("Delete", "Red", row,
-            UDim2.new(0, 54, 0, 26), UDim2.new(1, -56, 0, 5))
+            UDim2.new(0, 50, 0, 26), UDim2.new(1, -58, 0, 7))
         loadButton.MouseButton1Click:Connect(function()
             local preset = settings.ThemePresets[name]
             if type(preset) == "table" then
